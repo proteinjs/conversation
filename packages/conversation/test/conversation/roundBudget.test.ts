@@ -1,5 +1,6 @@
 import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
 import { Conversation, type GenerateStreamParams } from '../../src/Conversation';
+import type { UsageData } from '../../src/UsageData';
 import { fixtureModelData } from './fixtureModelData';
 
 /**
@@ -372,6 +373,106 @@ describe('the step budget — a boundary within the bar on every step phase (FRE
       expect(cutLatencyMs).toBeGreaterThanOrEqual(300);
       expect(cutLatencyMs).toBeLessThan(300 + Conversation.TEXT_CUT_GRACE_MS);
       expect(text).toMatch(/^Paragraph 0\.\n\n(Paragraph \d\.\n\n){0,2}FOLDED IN$/);
+    },
+    TIMEOUT
+  );
+
+  test(
+    '(b) MID-TEXT, after a finished step: a round cut for a note hands over that step’s use, so the total handed over is the sum of the steps listed, the cut round’s step in both',
+    async () => {
+      process.env.CONVERSATION_TOOL_SOFT_BUDGET_MS = '300';
+      const NOTE = 'Also mention costs.';
+      const inbox = new Inbox();
+      // The round's first step calls a tool and finishes, stating a use no other step states.
+      const toolStepUse = {
+        inputTokens: { total: 40, noCache: 40, cacheRead: 0, cacheWrite: 0 },
+        outputTokens: { total: 7, text: 7, reasoning: 0 },
+      };
+      const paragraphs = Array.from({ length: 10 }, (_, i) => `Paragraph ${i}.\n\n`);
+      let call = 0;
+      const model = new MockLanguageModelV3({
+        doStream: async (options: { prompt: Prompt; abortSignal?: AbortSignal }) => {
+          call++;
+          if (call === 1) {
+            return {
+              stream: convertArrayToReadableStream([
+                { type: 'stream-start' as const, warnings: [] },
+                { type: 'tool-call' as const, toolCallId: 'tc-1', toolName: 'doWork', input: '{}' },
+                {
+                  type: 'finish' as const,
+                  finishReason: { unified: 'tool-calls' as const, raw: 'tool_use' },
+                  usage: toolStepUse,
+                },
+              ]),
+            };
+          }
+          if (call === 2) {
+            // The same round's second step: a paragraph every 400 ms for 4 s; the note lands after
+            // paragraph 0 has streamed, so the round is cut at the first break past N.
+            setTimeout(() => inbox.push(NOTE), 500);
+            return {
+              stream: scheduledStream(options.abortSignal, [
+                { afterMs: 0, parts: [{ type: 'text-start', id: 't1' }] },
+                ...paragraphs.map((paragraph) => ({
+                  afterMs: 400,
+                  parts: [{ type: 'text-delta', id: 't1', delta: paragraph }],
+                })),
+                {
+                  afterMs: 0,
+                  parts: [
+                    { type: 'text-end', id: 't1' },
+                    { type: 'finish', finishReason: { unified: 'stop', raw: 'stop' }, usage },
+                  ],
+                },
+              ]),
+            };
+          }
+          return { stream: textStep('FOLDED IN') };
+        },
+      });
+      const handed: UsageData[] = [];
+      const result = await conversation('round-budget-cut-after-a-finished-step').generateStream({
+        messages: ['do the work, then write a long answer'],
+        model: model as never,
+        tools: [
+          {
+            definition: { name: 'doWork', description: 'work', parameters: { type: 'object', properties: {} } },
+            call: async () => ({ ok: true }),
+          },
+        ],
+        onUsageData: async (usageData) => {
+          handed.push(usageData);
+        },
+        ...inbox.params(),
+      });
+      const { text } = await collect(result.fullStream);
+      await result.usage;
+
+      // The round was cut and the same response went on: the tool step, the cut step, the continuation.
+      expect(call).toBe(3);
+      expect(text).toMatch(/^Paragraph 0\.\n\n(Paragraph \d\.\n\n){0,2}FOLDED IN$/);
+
+      expect(handed).toHaveLength(1);
+      const steps = handed[0].steps ?? [];
+      // The steps listed: the cut round's finished step and the continuation's. The step that was
+      // cut states no use and is listed nowhere.
+      expect(steps.map((step) => [step.inputTokens, step.outputTokens])).toEqual([
+        [40, 7],
+        [1, 1],
+      ]);
+      // The total is their sum, in tokens and in price.
+      const listed = (count: (step: (typeof steps)[number]) => number) =>
+        steps.reduce((sum, step) => sum + count(step), 0);
+      expect(handed[0].totalTokenUsage).toMatchObject({
+        inputTokens: listed((step) => step.inputTokens),
+        outputTokens: listed((step) => step.outputTokens),
+        totalTokens: listed((step) => step.totalTokens),
+      });
+      expect(handed[0].totalTokenUsage.totalTokens).toBe(49);
+      expect(handed[0].totalCostUsd.totalUsd).toBeCloseTo(
+        listed((step) => step.costUsd),
+        12
+      );
     },
     TIMEOUT
   );
