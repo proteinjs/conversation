@@ -170,21 +170,36 @@ describe('StepUsage.tools — a step names its tool calls with their sizes', () 
     );
   });
 
-  test('L3: costUsd per step prices the step’s OWN usage; Σ steps reconciles to the total; 0 per step for an unpriced model', () => {
-    const priced = internals().mapSdkUsage(SUMMED, MODEL, twoSteps());
-    const perStep = [STEP_1, STEP_2].map(
-      (step) => calculateUsageCostUsd(MODEL, tokenUsageOf(step), { modelData: fixtureModelData }).totalUsd
-    );
-    expect(perStep[0]).toBeGreaterThan(0);
-    expect(perStep[0]).not.toBeCloseTo(perStep[1], 12);
-    expect(priced.steps?.map((step) => step.costUsd)).toEqual(perStep);
-    const summed = priced.steps!.reduce((sum, step) => sum + step.costUsd, 0);
-    expect(Math.abs(summed - priced.totalCostUsd.totalUsd)).toBeLessThanOrEqual(1e-9 * priced.steps!.length);
+  test(
+    'L3: costUsd per step prices the step’s OWN usage; Σ steps reconciles to the total, also in what a streamed turn hands over when it ends normally, is stopped by its caller, or has a later request refused; 0 per step for an unpriced model',
+    async () => {
+      const priced = internals().mapSdkUsage(SUMMED, MODEL, twoSteps());
+      const perStep = [STEP_1, STEP_2].map(
+        (step) => calculateUsageCostUsd(MODEL, tokenUsageOf(step), { modelData: fixtureModelData }).totalUsd
+      );
+      expect(perStep[0]).toBeGreaterThan(0);
+      expect(perStep[0]).not.toBeCloseTo(perStep[1], 12);
+      expect(priced.steps?.map((step) => step.costUsd)).toEqual(perStep);
+      const summed = priced.steps!.reduce((sum, step) => sum + step.costUsd, 0);
+      expect(Math.abs(summed - priced.totalCostUsd.totalUsd)).toBeLessThanOrEqual(1e-9 * priced.steps!.length);
 
-    const unpriced = internals(modelDataFromRows({})).mapSdkUsage(SUMMED, MODEL, twoSteps());
-    expect(unpriced.steps?.map((step) => step.costUsd)).toEqual([0, 0]);
-    expect(unpriced.totalCostUsd.totalUsd).toBe(0);
-  });
+      // Through the loop: the total a streamed turn hands its caller is the sum of the use of the
+      // steps it hands over, tokens by kind and their price, however the turn ends.
+      for (const [end, requests] of Object.entries(TURN_THAT)) {
+        const [handedUsage] = await handedOverBy(modelThatPlays(requests));
+        const steps = handedUsage.steps ?? [];
+        expect({ end, total: handedUsage.totalTokenUsage }).toEqual({ end, total: sumOf(steps.map(tokensOf)) });
+        const stepsUsd = steps.reduce((sum, step) => sum + step.costUsd, 0);
+        expect(stepsUsd).toBeGreaterThan(0);
+        expect(Math.abs(stepsUsd - handedUsage.totalCostUsd.totalUsd)).toBeLessThanOrEqual(1e-9 * steps.length);
+      }
+
+      const unpriced = internals(modelDataFromRows({})).mapSdkUsage(SUMMED, MODEL, twoSteps());
+      expect(unpriced.steps?.map((step) => step.costUsd)).toEqual([0, 0]);
+      expect(unpriced.totalCostUsd.totalUsd).toBe(0);
+    },
+    TIMEOUT
+  );
 
   test('L4: a step without usage (the partial-usage placeholders) lists no step — and so no tools — while its calls still count', () => {
     const usage = internals().mapSdkUsage(SUMMED, MODEL, [
@@ -244,19 +259,20 @@ const usage = {
 
 type Step = { type: 'tool'; toolName: string; input: string } | { type: 'text'; text: string };
 
-const stepStream = (step: Step, id: string) =>
+/** A step's stream: it states `stated` as its use at its end (the suite's one use, unless a case names the step's own). */
+const stepStream = (step: Step, id: string, stated = usage) =>
   step.type === 'tool'
     ? convertArrayToReadableStream([
         { type: 'stream-start' as const, warnings: [] },
         { type: 'tool-call' as const, toolCallId: id, toolName: step.toolName, input: step.input },
-        { type: 'finish' as const, finishReason: { unified: 'tool-calls' as const, raw: 'tool_use' }, usage },
+        { type: 'finish' as const, finishReason: { unified: 'tool-calls' as const, raw: 'tool_use' }, usage: stated },
       ])
     : convertArrayToReadableStream([
         { type: 'stream-start' as const, warnings: [] },
         { type: 'text-start' as const, id: 't1' },
         { type: 'text-delta' as const, id: 't1', delta: step.text },
         { type: 'text-end' as const, id: 't1' },
-        { type: 'finish' as const, finishReason: { unified: 'stop' as const, raw: 'stop' }, usage },
+        { type: 'finish' as const, finishReason: { unified: 'stop' as const, raw: 'stop' }, usage: stated },
       ]);
 
 /** A model that plays the scripted steps and records every request's prompt as the provider saw it. */
@@ -409,6 +425,238 @@ describe('StepUsage.tools — through the loop', () => {
         buffered.usage.steps!.map((step) => step.costUsd)
       );
       expect(streamedUsage.steps![0].costUsd).toBeGreaterThan(0);
+    },
+    TIMEOUT
+  );
+});
+
+// ── What a streamed turn hands its caller at its end: its total against the steps it lists ──
+
+/** A step's use as a provider's stream states it at the step's end, every kind of token told apart. */
+const statedUse = (over: {
+  fresh: number;
+  cacheRead: number;
+  cacheWrite: number;
+  text: number;
+  reasoning: number;
+}) => ({
+  inputTokens: {
+    total: over.fresh + over.cacheRead + over.cacheWrite,
+    noCache: over.fresh,
+    cacheRead: over.cacheRead,
+    cacheWrite: over.cacheWrite,
+  },
+  outputTokens: { total: over.text + over.reasoning, text: over.text, reasoning: over.reasoning },
+});
+type StatedUse = ReturnType<typeof statedUse>;
+
+/** The same use as a caller is handed it. */
+const handedUse = (stated: StatedUse): TokenUsage => ({
+  inputTokens: stated.inputTokens.total,
+  cachedInputTokens: stated.inputTokens.cacheRead,
+  cacheWriteTokens: stated.inputTokens.cacheWrite,
+  reasoningTokens: stated.outputTokens.reasoning,
+  outputTokens: stated.outputTokens.total,
+  totalTokens: stated.inputTokens.total + stated.outputTokens.total,
+});
+
+const tokensOf = (use: TokenUsage): TokenUsage => ({
+  inputTokens: use.inputTokens,
+  cachedInputTokens: use.cachedInputTokens,
+  cacheWriteTokens: use.cacheWriteTokens,
+  reasoningTokens: use.reasoningTokens,
+  outputTokens: use.outputTokens,
+  totalTokens: use.totalTokens,
+});
+
+const sumOf = (uses: TokenUsage[]): TokenUsage =>
+  uses.reduce(
+    (sum, use) => ({
+      inputTokens: sum.inputTokens + use.inputTokens,
+      cachedInputTokens: sum.cachedInputTokens + use.cachedInputTokens,
+      cacheWriteTokens: sum.cacheWriteTokens + use.cacheWriteTokens,
+      reasoningTokens: sum.reasoningTokens + use.reasoningTokens,
+      outputTokens: sum.outputTokens + use.outputTokens,
+      totalTokens: sum.totalTokens + use.totalTokens,
+    }),
+    { inputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, outputTokens: 0, totalTokens: 0 }
+  );
+
+const FIRST_STEP = statedUse({ fresh: 1_000, cacheRead: 9_000, cacheWrite: 30_000, text: 180, reasoning: 120 });
+const SECOND_STEP = statedUse({ fresh: 500, cacheRead: 40_000, cacheWrite: 500, text: 700, reasoning: 200 });
+const THIRD_STEP = statedUse({ fresh: 400, cacheRead: 41_000, cacheWrite: 600, text: 60, reasoning: 40 });
+
+const ANSWER_TEXT = 'The sources are listed.';
+/** What a step that never finishes has written by the time its turn is stopped. */
+const UNFINISHED_TEXT = 'The sources a';
+
+/** One request of a scripted turn: a step that finishes and states its use, a request that is refused, or a step that never finishes. */
+type ScriptedRequest = { step: Step; use: StatedUse } | 'is refused' | 'never finishes';
+
+const callsATool = (use: StatedUse): ScriptedRequest => ({
+  step: { type: 'tool', toolName: 'Glob', input: '{"pattern":"src/*.ts"}' },
+  use,
+});
+const answers = (use: StatedUse): ScriptedRequest => ({ step: { type: 'text', text: ANSWER_TEXT }, use });
+
+/** The scripted turns of one round: each finishes two tool steps, and they differ in how the third request ends. */
+type EndOfTurn = 'ends normally' | 'is stopped by its caller during its third step' | 'has its third request refused';
+const TURN_THAT: Record<EndOfTurn, ScriptedRequest[]> = {
+  'ends normally': [callsATool(FIRST_STEP), callsATool(SECOND_STEP), answers(THIRD_STEP)],
+  'is stopped by its caller during its third step': [callsATool(FIRST_STEP), callsATool(SECOND_STEP), 'never finishes'],
+  'has its third request refused': [callsATool(FIRST_STEP), callsATool(SECOND_STEP), 'is refused'],
+};
+
+/**
+ * A step that begins to write and never finishes: it ends when its call is stopped, as a
+ * provider's stream does (the read fails with an AbortError).
+ */
+const unfinishedStep = (stoppedBy?: AbortSignal): ReadableStream<any> =>
+  new ReadableStream({
+    start(controller) {
+      controller.enqueue({ type: 'stream-start', warnings: [] });
+      controller.enqueue({ type: 'text-start', id: 't1' });
+      controller.enqueue({ type: 'text-delta', id: 't1', delta: UNFINISHED_TEXT });
+      stoppedBy?.addEventListener(
+        'abort',
+        () => controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+        { once: true }
+      );
+    },
+  });
+
+/** A model that plays the scripted requests in order. */
+function modelThatPlays(requests: ScriptedRequest[]): MockLanguageModelV3 {
+  let sent = 0;
+  return new MockLanguageModelV3({
+    doStream: async ({ abortSignal }) => {
+      const request = requests[sent++];
+      if (request === 'is refused') {
+        throw new Error('The request was refused.');
+      }
+      if (request === 'never finishes') {
+        return { stream: unfinishedStep(abortSignal) };
+      }
+      return { stream: stepStream(request.step, `tc-${sent}`, request.use) };
+    },
+  });
+}
+
+/**
+ * Reads a scripted turn as a stream and returns every usage its caller was handed. The caller
+ * stops the turn once a step that never finishes has begun to write. Given `noteArrivesAt`, a
+ * note arrives while the caller reads that text, so the turn goes on in a second round.
+ */
+async function handedOverBy(model: MockLanguageModelV3, opts: { noteArrivesAt?: string } = {}): Promise<UsageData[]> {
+  const stop = new AbortController();
+  const notes: string[] = [];
+  const handed: UsageData[] = [];
+  const turn = await buildConversation([globTool]).generateStream({
+    messages: ['list the sources'],
+    model: model as never,
+    abortSignal: stop.signal,
+    onUsageData: async (usageData) => {
+      handed.push(usageData);
+    },
+    ...(opts.noteArrivesAt === undefined
+      ? {}
+      : { absorbExitNotes: true, drainInjectedContext: () => notes.splice(0, notes.length) }),
+  });
+  try {
+    for await (const part of turn.fullStream) {
+      if (part.type !== 'text-delta') {
+        continue;
+      }
+      if (part.textDelta === UNFINISHED_TEXT) {
+        stop.abort();
+      } else if (part.textDelta === opts.noteArrivesAt) {
+        notes.push('List the tests too.');
+      }
+    }
+  } catch {
+    // A turn that fails says so to its reader; what it handed over is read below.
+  }
+  await turn.usage;
+  return handed;
+}
+
+describe('what a streamed turn hands its caller at its end', () => {
+  const stoppedOrRefused: EndOfTurn[] = [
+    'is stopped by its caller during its third step',
+    'has its third request refused',
+  ];
+  test.each(stoppedOrRefused)(
+    'a turn that %s hands over the use of its two finished steps: tokens by kind, priced as the library prices it',
+    async (end) => {
+      const handed = await handedOverBy(modelThatPlays(TURN_THAT[end]));
+
+      expect(handed).toHaveLength(1);
+      const [handedUsage] = handed;
+      const finished = [handedUse(FIRST_STEP), handedUse(SECOND_STEP)];
+      expect(handedUsage.totalTokenUsage).toEqual(sumOf(finished));
+      expect(handedUsage.totalCostUsd).toEqual(
+        calculateUsageCostUsd(handedUsage.model, sumOf(finished), { modelData: fixtureModelData })
+      );
+      expect(handedUsage.totalCostUsd.totalUsd).toBeGreaterThan(0);
+      // The steps it lists are the two that finished, each with its own use.
+      expect(handedUsage.steps?.map(tokensOf)).toEqual(finished);
+      expect(handedUsage.totalRequestsToAssistant).toBe(2);
+    },
+    TIMEOUT
+  );
+
+  test(
+    'a turn that ends normally hands over the numbers it always did, to the token',
+    async () => {
+      const handed = await handedOverBy(modelThatPlays(TURN_THAT['ends normally']));
+
+      expect(handed).toHaveLength(1);
+      const [handedUsage] = handed;
+      // Written out by hand: the three steps' stated use added up by kind, and its price at the fixture's rates.
+      const total: TokenUsage = {
+        inputTokens: 123_000,
+        cachedInputTokens: 90_000,
+        cacheWriteTokens: 31_100,
+        reasoningTokens: 360,
+        outputTokens: 1_300,
+        totalTokens: 124_300,
+      };
+      expect(handedUsage.totalTokenUsage).toEqual(total);
+      expect(handedUsage.totalCostUsd).toEqual(
+        calculateUsageCostUsd(handedUsage.model, total, { modelData: fixtureModelData })
+      );
+      expect(handedUsage.totalCostUsd.totalUsd).toBeCloseTo(0.281375, 12);
+      expect(handedUsage.steps?.map(tokensOf)).toEqual([
+        handedUse(FIRST_STEP),
+        handedUse(SECOND_STEP),
+        handedUse(THIRD_STEP),
+      ]);
+      expect(handedUsage.totalRequestsToAssistant).toBe(3);
+    },
+    TIMEOUT
+  );
+
+  test(
+    'a turn of two rounds stopped in its second round hands over the first round’s own total and the second round’s finished step',
+    async () => {
+      // The first round finishes a tool step and answers. A note arrives while the caller reads
+      // that answer, so the turn goes on in a second round, which finishes one tool step and is
+      // stopped while its next step is still writing.
+      const model = modelThatPlays([
+        callsATool(FIRST_STEP),
+        answers(SECOND_STEP),
+        callsATool(THIRD_STEP),
+        'never finishes',
+      ]);
+      const handed = await handedOverBy(model, { noteArrivesAt: ANSWER_TEXT });
+      expect(model.doStreamCalls).toHaveLength(4);
+
+      expect(handed).toHaveLength(1);
+      const [handedUsage] = handed;
+      const counted = [handedUse(FIRST_STEP), handedUse(SECOND_STEP), handedUse(THIRD_STEP)];
+      expect(handedUsage.totalTokenUsage).toEqual(sumOf(counted));
+      expect(handedUsage.steps?.map(tokensOf)).toEqual(counted);
+      expect(handedUsage.totalRequestsToAssistant).toBe(3);
     },
     TIMEOUT
   );

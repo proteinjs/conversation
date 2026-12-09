@@ -1146,8 +1146,16 @@ export class Conversation {
         const rounds = settled
           .filter((s): s is PromiseFulfilledResult<any> => s.status === 'fulfilled')
           .map((s) => s.value);
-        const summed = rounds.reduce(
-          (acc, { usage }) => ({
+        // WHAT A TURN THAT ENDS EARLY REPORTS: a round whose stream ended before its closing part
+        // (the caller's signal stopped it, or a later request was refused) states no total of its
+        // own, so its use is the use of the steps it finished; a step still in flight states no
+        // use and is not counted. A round that states its own total is summed from that total
+        // alone, so no step is counted twice.
+        const uses: Array<LanguageModelUsage | undefined> = rounds.flatMap(({ usage, steps }) =>
+          Conversation.statesACount(usage) ? [usage] : (steps ?? []).map((step: UsageStep) => step.usage)
+        );
+        const summed = uses.reduce(
+          (acc, usage) => ({
             inputTokens: acc.inputTokens + (usage?.inputTokens ?? 0),
             outputTokens: acc.outputTokens + (usage?.outputTokens ?? 0),
             totalTokens:
@@ -4128,6 +4136,11 @@ export class Conversation {
    */
   private processAiSdkUsage(result: { usage: LanguageModelUsage }, modelString: string): UsageData {
     return this.mapSdkUsage(result.usage, modelString);
+  }
+
+  /** Whether a usage states any count at all: the total of a round that ended early states none. */
+  private static statesACount(usage?: LanguageModelUsage): boolean {
+    return usage?.inputTokens != null || usage?.outputTokens != null || usage?.totalTokens != null;
   }
 
   /**
