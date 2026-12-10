@@ -932,7 +932,6 @@ export class Conversation {
     let turnHasFinishedStep = false;
 
     const startCall = (callMessages: ModelMessage[], roundSignal?: AbortSignal, callRung: DispatchRung = rung) => {
-      let call: ReturnType<FinishedSteps<UsageStep>['begin']> | undefined;
       const round = streamText({
         model: callRung.model,
         messages: callMessages,
@@ -1054,7 +1053,7 @@ export class Conversation {
           }
         },
       });
-      call = finished.begin(callRung.modelString);
+      const call = finished.begin(callRung.modelString);
       // The call's stream has ended when the client library's own read of it to the end returns,
       // which it does at a close, a stop and a failure alike.
       call.endsWith(round.consumeStream());
@@ -2135,7 +2134,6 @@ export class Conversation {
     // (its caller stops it, a later request is refused, a later step's stream breaks off) still
     // reports the use of every step it finished; a step still in flight states no use.
     const finished = new FinishedSteps<UsageStep>();
-    let call: ReturnType<FinishedSteps<UsageStep>['begin']> | undefined;
     const handOverUse = async (): Promise<UsageData> => {
       const usage = this.processAiSdkUsage({ usage: finished.sum() }, args.modelString);
       if (params.onUsageData) {
@@ -2175,7 +2173,7 @@ export class Conversation {
       }),
     });
 
-    call = finished.begin(args.modelString);
+    const call = finished.begin(args.modelString);
     call.endsWith(result.consumeStream());
 
     // Drain the stream. `streamText` never rejects — terminal failures arrive as `error`
@@ -4551,7 +4549,6 @@ export class Conversation {
     // stream is read under stops THIS call when its connection goes silent, never the turn.
     const ownController = new AbortController();
     try {
-      let call: ReturnType<FinishedSteps<UsageStep>['begin']> | undefined;
       const result = streamText({
         model: args.model,
         messages: request,
@@ -4571,7 +4568,7 @@ export class Conversation {
         // here, so a tool call the model drew anyway is no call of the turn's.
         onStepFinish: (step) => call?.add({ usage: step.usage }),
       });
-      call = args.finished.begin(args.modelString);
+      const call = args.finished.begin(args.modelString);
       // The call's stream has ended when the client library's own read of it to the end returns,
       // which it does at a close, a stop and a failure alike.
       call.endsWith(result.consumeStream());
