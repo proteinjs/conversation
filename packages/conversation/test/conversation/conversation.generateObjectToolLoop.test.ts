@@ -1,6 +1,7 @@
 import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
 import { Conversation } from '../../src/Conversation';
 import { Function } from '../../src/Function';
+import type { UsageData } from '../../src/UsageData';
 import { fixtureModelData } from './fixtureModelData';
 
 /**
@@ -239,6 +240,147 @@ describe('Conversation.generateObject tool loop — request shape', () => {
       for (const prompt of prompts) {
         expect(markedCount(prompt)).toBe(0);
       }
+    },
+    TIMEOUT
+  );
+});
+
+/**
+ * THE LOOP'S USE IS HANDED OVER HOWEVER THE LOOP ENDS. Each step of the loop is a request the
+ * provider answered; a loop that ends early (its caller stops it, a later request is refused, a
+ * later step's stream breaks off) hands over the use of the steps it finished, once, before it
+ * throws. A loop that ends with its answer hands over what it always did.
+ */
+describe('Conversation.generateObject tool loop — its use is handed over however it ends', () => {
+  type EarlyEnd =
+    | 'is stopped by its caller during its third step'
+    | 'has its third request refused'
+    | 'has its third step break off in the middle of a read';
+
+  /** Two finished investigate steps, then a third request whose step never finishes. */
+  const loopThat = (end: EarlyEnd, stop: AbortController) => {
+    let requests = 0;
+    return new MockLanguageModelV3({
+      doStream: async ({ abortSignal }) => {
+        requests++;
+        if (requests <= 2) {
+          return { stream: streamToolCallStep(`tc-${requests}`) };
+        }
+        if (end === 'has its third request refused') {
+          throw new Error('The request was refused.');
+        }
+        const stopped = end === 'is stopped by its caller during its third step';
+        if (stopped) {
+          setTimeout(() => stop.abort(), 20);
+        }
+        return {
+          stream: new ReadableStream<any>({
+            start(controller) {
+              controller.enqueue({ type: 'stream-start', warnings: [] });
+              controller.enqueue({ type: 'text-start', id: 't1' });
+              controller.enqueue({ type: 'text-delta', id: 't1', delta: 'Looking at the' });
+              if (stopped) {
+                // As a provider's stream does when its call is stopped: the read fails with an AbortError.
+                abortSignal?.addEventListener(
+                  'abort',
+                  () => controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+                  { once: true }
+                );
+              }
+            },
+            pull(controller) {
+              if (!stopped) {
+                // As a lost connection does: the next read fails.
+                controller.error(new Error('socket hang up'));
+              }
+            },
+          }),
+        };
+      },
+    });
+  };
+
+  const ends: EarlyEnd[] = [
+    'is stopped by its caller during its third step',
+    'has its third request refused',
+    'has its third step break off in the middle of a read',
+  ];
+  test.each(ends)(
+    'a loop that %s hands over the use of its two finished steps, once, before it throws',
+    async (end) => {
+      const stop = new AbortController();
+      const handed: UsageData[] = [];
+      const conversation = new Conversation({
+        modelData: fixtureModelData,
+        name: 'generate-object-tool-loop-early-end',
+        logLevel: 'error',
+        limits: { enforceLimits: false },
+      });
+
+      let handedWhenItThrew: number | undefined;
+      await conversation
+        .generateObject<{ answer: string }>({
+          messages: ['Investigate, then answer.'],
+          model: loopThat(end, stop) as never,
+          schema: answerSchema,
+          maxToolCalls: 5,
+          tools: [investigateTool],
+          abortSignal: stop.signal,
+          onUsageData: async (usageData) => {
+            handed.push(usageData);
+          },
+        })
+        .then(
+          () => undefined,
+          () => {
+            handedWhenItThrew = handed.length;
+          }
+        );
+
+      // It threw, and its use had been handed over by then: two steps of 500 tokens in and 100 out.
+      expect(handedWhenItThrew).toBe(1);
+      expect(handed).toHaveLength(1);
+      expect(handed[0].totalTokenUsage).toMatchObject({ inputTokens: 1_000, outputTokens: 200, totalTokens: 1_200 });
+      expect(handed[0].totalCostUsd.totalUsd).toBeGreaterThan(0);
+    },
+    TIMEOUT
+  );
+
+  test(
+    'a loop that ends with its answer hands over the numbers it always did',
+    async () => {
+      const handed: UsageData[] = [];
+      const { model } = buildScriptedModel('claude-opus-4-8');
+      const conversation = new Conversation({
+        modelData: fixtureModelData,
+        name: 'generate-object-tool-loop-clean-end',
+        logLevel: 'error',
+        limits: { enforceLimits: false },
+      });
+      const result = await conversation.generateObject<{ answer: string }>({
+        messages: ['Investigate, then answer.'],
+        model: model as never,
+        schema: answerSchema,
+        maxToolCalls: 5,
+        tools: [investigateTool],
+        onUsageData: async (usageData) => {
+          handed.push(usageData);
+        },
+      });
+
+      expect(result.object).toEqual({ answer: '42' });
+      // Two steps of 500 tokens in and 100 out: handed over once, as one sum with no list of steps.
+      expect(handed).toEqual([result.usage]);
+      expect(result.usage.totalTokenUsage).toEqual({
+        inputTokens: 1_000,
+        cachedInputTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        outputTokens: 200,
+        totalTokens: 1_200,
+      });
+      expect(result.usage.totalRequestsToAssistant).toBe(1);
+      expect('steps' in result.usage).toBe(false);
     },
     TIMEOUT
   );

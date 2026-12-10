@@ -1943,7 +1943,18 @@ export class Conversation {
           return null;
         }
       }) as RepairTextFunction,
-    }).catch((error: unknown) => {
+    }).catch(async (error: unknown) => {
+      // A request that ran to its end but whose answer was not the object states its use on the
+      // client library's error: that use is handed over, once, before the typed error. A usage
+      // callback that throws here is said in the log and never hides the request's failure.
+      if (params.onUsageData && NoObjectGeneratedError.isInstance(error) && error.usage) {
+        await params.onUsageData(this.processAiSdkUsage({ usage: error.usage }, modelString)).catch((handOverError) =>
+          this.logger.error({
+            message: 'The usage of an object request could not be handed over',
+            error: handOverError instanceof Error ? handOverError : new Error(String(handOverError)),
+          })
+        );
+      }
       throw ProviderFailureLine.mark(this.typeObjectFailure(error, { params, modelString, provider }), {
         modelId: modelString,
         provider,
@@ -2077,10 +2088,25 @@ export class Conversation {
     // Timeout, burning the transport retry budget (observed live: 5-min stall → Headers
     // Timeout). Streaming returns headers at first byte, retiring that failure class; loop
     // semantics (stopWhen, tool execution, the submit contract) are unchanged.
+    //
+    // WHAT THE LOOP HANDS OVER AS ITS USE: the steps it finished, each kept as it finishes, summed
+    // and handed over ONCE: at the loop's clean end, or before it throws. A loop that ends early
+    // (its caller stops it, a later request is refused, a later step's stream breaks off) still
+    // reports the use of every step it finished; a step still in flight states no use.
+    const finished = new FinishedSteps<UsageStep>();
+    let call: ReturnType<FinishedSteps<UsageStep>['begin']> | undefined;
+    const handOverUse = async (): Promise<UsageData> => {
+      const usage = this.processAiSdkUsage({ usage: finished.sum() }, args.modelString);
+      if (params.onUsageData) {
+        await params.onUsageData(usage);
+      }
+      return usage;
+    };
     const result = streamText({
       model: args.model,
       messages: loopMessages,
       onError: this.streamErrorLine({ modelId: args.modelString, provider: args.provider }),
+      onStepFinish: (step) => call?.add(step),
       tools,
       stopWhen: [stepCountIs(params.maxToolCalls ?? 50), hasToolCall('submit_result')],
       // Retries are owned by LlmTransportRetry (the wrapped model) — disable the SDK's own layer.
@@ -2108,29 +2134,41 @@ export class Conversation {
       }),
     });
 
+    call = finished.begin(args.modelString);
+    call.endsWith(result.consumeStream());
+
     // Drain the stream. `streamText` never rejects — terminal failures arrive as `error`
     // parts (same contract the writer loop's mapFullStream handles), so rethrow them here
     // to preserve the non-streaming shape's error/retry semantics for callers.
-    for await (const part of result.fullStream) {
-      if (part.type === 'error') {
-        throw Conversation.streamFailure((part as { error?: unknown }).error, {
-          modelId: args.modelString,
-          provider: args.provider,
-        });
+    try {
+      for await (const part of result.fullStream) {
+        if (part.type === 'error') {
+          throw Conversation.streamFailure((part as { error?: unknown }).error, {
+            modelId: args.modelString,
+            provider: args.provider,
+          });
+        }
+        if (part.type === 'abort') {
+          // The non-streaming shape rejected with the signal's reason (timeout/caller abort) —
+          // keep that visible instead of falling through to a bogus "no submit_result" error.
+          const reason = loopAbortSignal.aborted ? loopAbortSignal.reason : undefined;
+          throw reason instanceof Error ? reason : new Error('generateObject tool loop aborted');
+        }
       }
-      if (part.type === 'abort') {
-        // The non-streaming shape rejected with the signal's reason (timeout/caller abort) —
-        // keep that visible instead of falling through to a bogus "no submit_result" error.
-        const reason = loopAbortSignal.aborted ? loopAbortSignal.reason : undefined;
-        throw reason instanceof Error ? reason : new Error('generateObject tool loop aborted');
-      }
+    } catch (error) {
+      // The loop ended early: the use of the steps it finished is handed over before the throw.
+      // A usage callback that throws here is said in the log and never hides the loop's failure.
+      await handOverUse().catch((handOverError) =>
+        this.logger.error({
+          message: 'The usage of an object request could not be handed over',
+          error: handOverError instanceof Error ? handOverError : new Error(String(handOverError)),
+        })
+      );
+      throw error;
     }
-    const [steps, totalUsage, reasoningParts] = await Promise.all([result.steps, result.totalUsage, result.reasoning]);
+    const [steps, reasoningParts] = await Promise.all([result.steps, result.reasoning]);
 
-    const usage = this.processAiSdkUsage({ usage: totalUsage }, args.modelString);
-    if (params.onUsageData) {
-      await params.onUsageData(usage);
-    }
+    const usage = await handOverUse();
 
     if (submitted === undefined) {
       throw new Error(

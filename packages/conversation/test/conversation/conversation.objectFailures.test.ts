@@ -9,6 +9,7 @@ import {
   ObjectRefusedError,
   ObjectTruncatedError,
 } from '../../src/ObjectGenerationError';
+import type { UsageData } from '../../src/UsageData';
 import { fixtureModelData } from './fixtureModelData';
 
 /**
@@ -109,7 +110,11 @@ const caught = async (work: () => Promise<unknown>): Promise<unknown> => {
   throw new Error('the call did not fail');
 };
 
-const generateAgainst = (model: MockLanguageModelV3, maxTokens?: number) =>
+const generateAgainst = (
+  model: MockLanguageModelV3,
+  maxTokens?: number,
+  onUsageData?: (usageData: UsageData) => Promise<void>
+) =>
   caught(() =>
     new Conversation({
       modelData: fixtureModelData,
@@ -121,6 +126,7 @@ const generateAgainst = (model: MockLanguageModelV3, maxTokens?: number) =>
       model: model as never,
       schema,
       ...(maxTokens !== undefined ? { maxTokens } : {}),
+      ...(onUsageData ? { onUsageData } : {}),
     })
   );
 
@@ -253,6 +259,31 @@ describe('generateObject: a structured answer that was not the object is a typed
       });
       expect((error as ObjectParseError).textHead).toContain(TEXT_MARKER);
       expect(model.doGenerateCalls).toHaveLength(1);
+    },
+    TIMEOUT
+  );
+
+  test(
+    'a request that finished but whose answer was not the object hands over that request`s use, once, before its typed error',
+    async () => {
+      const model = answering({
+        text: `{"title": "x" ${TEXT_MARKER}`,
+        finishReason: 'stop',
+        stopReason: 'end_turn',
+        output: 12,
+      });
+      const handed: UsageData[] = [];
+
+      const error = await generateAgainst(model, undefined, async (usageData) => {
+        handed.push(usageData);
+      });
+
+      expect(ObjectParseError.isInstance(error)).toBe(true);
+      // The request ran to its end, so its use is stated: 1,258 tokens in and 12 out, one request.
+      expect(handed).toHaveLength(1);
+      expect(handed[0].totalTokenUsage).toMatchObject({ inputTokens: 1258, outputTokens: 12, totalTokens: 1270 });
+      expect(handed[0].totalRequestsToAssistant).toBe(1);
+      expect(handed[0].totalCostUsd.totalUsd).toBeGreaterThan(0);
     },
     TIMEOUT
   );
