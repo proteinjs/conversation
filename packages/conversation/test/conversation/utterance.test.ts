@@ -1,6 +1,7 @@
 import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
 import { Conversation, type GenerateStreamParams } from '../../src/Conversation';
 import { Utterance, type DrainedInput } from '../../src/Utterance';
+import type { UsageData } from '../../src/UsageData';
 import { fixtureModelData } from './fixtureModelData';
 
 /**
@@ -327,6 +328,175 @@ describe('the side utterance — one line said mid-round at the host’s ask (FR
     },
     TIMEOUT
   );
+
+  test(
+    'THE SIDE CALL’S USE: it is in the running sum at the next finished step, and in the final sum once',
+    async () => {
+      const nudger = new Nudger();
+      let mainStep = 0;
+      const model = new MockLanguageModelV3({
+        doStream: async (options: CallOptions) => {
+          if (Utterance.isRequest(options.prompt)) {
+            return { stream: textStep(LINE) };
+          }
+          mainStep++;
+          if (mainStep === 1) {
+            // The host nudges 100 ms into a silent think of 600 ms: the side call has finished
+            // by the time step 1 does.
+            setTimeout(() => nudger.push(NUDGE), 100);
+            return { stream: stalledStream(600, toolCallParts('tc-1', 'doWork')) };
+          }
+          return { stream: textStep('THE ANSWER') };
+        },
+      });
+      const running: UsageData[] = [];
+      const handed: UsageData[] = [];
+      const result = await conversation('utterance-side-use', true).generateStream({
+        messages: ['compare sql and nosql'],
+        model: model as never,
+        ...new Inbox().params(),
+        sideUtterance: () => nudger.wait(),
+        onPartialUsageData: async (sum) => {
+          running.push(sum);
+        },
+        onUsageData: async (sum) => {
+          handed.push(sum);
+        },
+      });
+      await collect(result.fullStream);
+      await result.usage;
+
+      // Every request states one input token. The side call's is counted with step 1's at step
+      // 1's end, then step 2's; the final sum counts the three once.
+      const inputAndRequests = (sum: UsageData) => [sum.totalTokenUsage.inputTokens, sum.totalRequestsToAssistant];
+      expect(running.map(inputAndRequests)).toEqual([
+        [2, 2],
+        [3, 3],
+      ]);
+      expect(handed.map(inputAndRequests)).toEqual([[3, 3]]);
+    },
+    TIMEOUT
+  );
+
+  test(
+    'A SIDE CALL STILL RUNNING AT THE TURN’S END: the final sum waits for its stream to end and counts its use once',
+    async () => {
+      const nudger = new Nudger();
+      let mainStep = 0;
+      const model = new MockLanguageModelV3({
+        doStream: async (options: CallOptions) => {
+          if (Utterance.isRequest(options.prompt)) {
+            // The side call answers 400 ms in: after the turn's own two steps have ended.
+            return {
+              stream: stalledStream(400, [
+                { type: 'stream-start' as const, warnings: [] },
+                { type: 'text-start' as const, id: 't1' },
+                { type: 'text-delta' as const, id: 't1', delta: LINE },
+                { type: 'text-end' as const, id: 't1' },
+                { type: 'finish' as const, finishReason: { unified: 'stop' as const, raw: 'stop' }, usage },
+              ]),
+            };
+          }
+          mainStep++;
+          if (mainStep === 1) {
+            setTimeout(() => nudger.push(NUDGE), 50);
+            return { stream: stalledStream(150, toolCallParts('tc-1', 'doWork')) };
+          }
+          return { stream: textStep('THE ANSWER') };
+        },
+      });
+      const handed: UsageData[] = [];
+      const result = await conversation('utterance-side-late', true).generateStream({
+        messages: ['compare sql and nosql'],
+        model: model as never,
+        ...new Inbox().params(),
+        sideUtterance: () => nudger.wait(),
+        onUsageData: async (sum) => {
+          handed.push(sum);
+        },
+      });
+      const { text } = await collect(result.fullStream);
+      await result.usage;
+
+      expect(text).toBe('THE ANSWER');
+      // One hand-over, with the side call's request in it: three requests, three input tokens.
+      expect(handed.map((sum) => [sum.totalTokenUsage.inputTokens, sum.totalRequestsToAssistant])).toEqual([[3, 3]]);
+    },
+    TIMEOUT
+  );
+
+  describe('with an idle window of 300 ms', () => {
+    let priorIdle: string | undefined;
+    beforeEach(() => {
+      priorIdle = process.env.CONVERSATION_STREAM_IDLE_TIMEOUT_MS;
+      process.env.CONVERSATION_STREAM_IDLE_TIMEOUT_MS = '300';
+    });
+    afterEach(() => {
+      if (priorIdle === undefined) {
+        delete process.env.CONVERSATION_STREAM_IDLE_TIMEOUT_MS;
+      } else {
+        process.env.CONVERSATION_STREAM_IDLE_TIMEOUT_MS = priorIdle;
+      }
+    });
+
+    test(
+      'A SILENT SIDE CALL: it is ended by itself at the idle window, the turn is not stopped, and the turn’s usage is handed over once',
+      async () => {
+        const nudger = new Nudger();
+        const stop = new AbortController();
+        let mainStep = 0;
+        const model = new MockLanguageModelV3({
+          doStream: async (options: CallOptions) => {
+            if (Utterance.isRequest(options.prompt)) {
+              // Nothing ever arrives on the side call's connection: it ends only when its call is
+              // stopped, as a provider's stream does (the read fails with an AbortError).
+              return {
+                stream: new ReadableStream<any>({
+                  start(controller) {
+                    options.abortSignal?.addEventListener(
+                      'abort',
+                      () => controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+                      { once: true }
+                    );
+                  },
+                }),
+              };
+            }
+            mainStep++;
+            if (mainStep === 1) {
+              setTimeout(() => nudger.push(NUDGE), 50);
+              return { stream: stalledStream(150, toolCallParts('tc-1', 'doWork')) };
+            }
+            return { stream: textStep('THE ANSWER') };
+          },
+        });
+        const handed: UsageData[] = [];
+        const result = await conversation('utterance-side-silent', true).generateStream({
+          messages: ['compare sql and nosql'],
+          model: model as never,
+          abortSignal: stop.signal,
+          ...new Inbox().params(),
+          sideUtterance: () => nudger.wait(),
+          onUsageData: async (sum) => {
+            handed.push(sum);
+          },
+        });
+        const { text, parts } = await collect(result.fullStream);
+        const usageData = await result.usage;
+
+        // The turn ran to its own end: both of its steps, its answer whole, no line from the side call.
+        expect(mainStep).toBe(2);
+        expect(text).toBe('THE ANSWER');
+        expect(parts.filter((part) => part.type === 'side-utterance')).toHaveLength(0);
+        expect(stop.signal.aborted).toBe(false);
+        // Its usage is handed over once: the turn's two steps (the side call finished none).
+        expect(handed).toHaveLength(1);
+        expect(usageData.totalRequestsToAssistant).toBe(2);
+        expect(usageData.totalTokenUsage.inputTokens).toBe(2);
+      },
+      TIMEOUT
+    );
+  });
 
   test(
     'NO ACKNOWLEDGMENT CALL ON ANY DOOR: at turn start and at a boundary drain the step itself takes the input in — no separate request precedes it, the input rides the next step as a plain user message, and no step-finish is flagged (RED at the pre-strip loop: the `utterance` switch made a take-in call on both doors)',

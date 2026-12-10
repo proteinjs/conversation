@@ -3,6 +3,7 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
 import { Logger, Log } from '@proteinjs/logger';
 import { Conversation, type StreamPart, type StreamSource } from '../../src/Conversation';
+import { FinishedSteps } from '../../src/FinishedSteps';
 import { LlmTransportRetry } from '../../src/LlmTransportRetry';
 import { fixtureModelData } from './fixtureModelData';
 
@@ -253,7 +254,7 @@ describe('the provider`s words stay off the library`s own lines on the stream pa
           provider: string;
           modelString: string;
           abortSignal: AbortSignal;
-          onResult: (result: unknown) => void;
+          finished: FinishedSteps<object>;
         }): Promise<string | undefined>;
       };
       const conversation = newConversation('warn') as unknown as UtteranceInternals;
@@ -271,7 +272,7 @@ describe('the provider`s words stay off the library`s own lines on the stream pa
         provider: 'anthropic',
         modelString: 'claude-test',
         abortSignal: new AbortController().signal,
-        onResult: () => undefined,
+        finished: new FinishedSteps(),
       });
 
       expect(line).toBeUndefined();

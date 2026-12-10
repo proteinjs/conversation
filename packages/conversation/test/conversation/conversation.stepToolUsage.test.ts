@@ -489,9 +489,14 @@ const THIRD_STEP = statedUse({ fresh: 400, cacheRead: 41_000, cacheWrite: 600, t
 const ANSWER_TEXT = 'The sources are listed.';
 /** What a step that never finishes has written by the time its turn is stopped. */
 const UNFINISHED_TEXT = 'The sources a';
+/** What a step whose stream breaks off has written before the break. */
+const BROKEN_OFF_TEXT = 'The sources ar';
 
-/** One request of a scripted turn: a step that finishes and states its use, a request that is refused, or a step that never finishes. */
-type ScriptedRequest = { step: Step; use: StatedUse } | 'is refused' | 'never finishes';
+/**
+ * One request of a scripted turn: a step that finishes and states its use, a request that is
+ * refused, a step that never finishes, or a step whose stream breaks off in the middle of a read.
+ */
+type ScriptedRequest = { step: Step; use: StatedUse } | 'is refused' | 'never finishes' | 'breaks off';
 
 const callsATool = (use: StatedUse): ScriptedRequest => ({
   step: { type: 'tool', toolName: 'Glob', input: '{"pattern":"src/*.ts"}' },
@@ -500,28 +505,43 @@ const callsATool = (use: StatedUse): ScriptedRequest => ({
 const answers = (use: StatedUse): ScriptedRequest => ({ step: { type: 'text', text: ANSWER_TEXT }, use });
 
 /** The scripted turns of one round: each finishes two tool steps, and they differ in how the third request ends. */
-type EndOfTurn = 'ends normally' | 'is stopped by its caller during its third step' | 'has its third request refused';
+type EndOfTurn =
+  | 'ends normally'
+  | 'is stopped by its caller during its third step'
+  | 'has its third request refused'
+  | 'has its third step break off in the middle of a read';
 const TURN_THAT: Record<EndOfTurn, ScriptedRequest[]> = {
   'ends normally': [callsATool(FIRST_STEP), callsATool(SECOND_STEP), answers(THIRD_STEP)],
   'is stopped by its caller during its third step': [callsATool(FIRST_STEP), callsATool(SECOND_STEP), 'never finishes'],
   'has its third request refused': [callsATool(FIRST_STEP), callsATool(SECOND_STEP), 'is refused'],
+  'has its third step break off in the middle of a read': [
+    callsATool(FIRST_STEP),
+    callsATool(SECOND_STEP),
+    'breaks off',
+  ],
 };
 
 /**
- * A step that begins to write and never finishes: it ends when its call is stopped, as a
- * provider's stream does (the read fails with an AbortError).
+ * A step that begins to write and never finishes. Given its call's signal, it ends when the call
+ * is stopped, as a provider's stream does (the read fails with an AbortError). Given none, its
+ * next read fails, as a lost connection does.
  */
 const unfinishedStep = (stoppedBy?: AbortSignal): ReadableStream<any> =>
   new ReadableStream({
     start(controller) {
       controller.enqueue({ type: 'stream-start', warnings: [] });
       controller.enqueue({ type: 'text-start', id: 't1' });
-      controller.enqueue({ type: 'text-delta', id: 't1', delta: UNFINISHED_TEXT });
+      controller.enqueue({ type: 'text-delta', id: 't1', delta: stoppedBy ? UNFINISHED_TEXT : BROKEN_OFF_TEXT });
       stoppedBy?.addEventListener(
         'abort',
         () => controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' })),
         { once: true }
       );
+    },
+    pull(controller) {
+      if (!stoppedBy) {
+        controller.error(new Error('socket hang up'));
+      }
     },
   });
 
@@ -534,8 +554,8 @@ function modelThatPlays(requests: ScriptedRequest[]): MockLanguageModelV3 {
       if (request === 'is refused') {
         throw new Error('The request was refused.');
       }
-      if (request === 'never finishes') {
-        return { stream: unfinishedStep(abortSignal) };
+      if (request === 'never finishes' || request === 'breaks off') {
+        return { stream: unfinishedStep(request === 'never finishes' ? abortSignal : undefined) };
       }
       return { stream: stepStream(request.step, `tc-${sent}`, request.use) };
     },
@@ -544,10 +564,15 @@ function modelThatPlays(requests: ScriptedRequest[]): MockLanguageModelV3 {
 
 /**
  * Reads a scripted turn as a stream and returns every usage its caller was handed. The caller
- * stops the turn once a step that never finishes has begun to write. Given `noteArrivesAt`, a
- * note arrives while the caller reads that text, so the turn goes on in a second round.
+ * stops the turn once a step that never finishes has begun to write (a step that breaks off is
+ * left to fail by itself). Given `noteArrivesAt`, a note arrives while the caller reads that
+ * text, so the turn goes on in a second round. Given `running`, every running sum the caller is
+ * handed as the turn runs is added to it.
  */
-async function handedOverBy(model: MockLanguageModelV3, opts: { noteArrivesAt?: string } = {}): Promise<UsageData[]> {
+async function handedOverBy(
+  model: MockLanguageModelV3,
+  opts: { noteArrivesAt?: string; running?: UsageData[] } = {}
+): Promise<UsageData[]> {
   const stop = new AbortController();
   const notes: string[] = [];
   const handed: UsageData[] = [];
@@ -558,6 +583,13 @@ async function handedOverBy(model: MockLanguageModelV3, opts: { noteArrivesAt?: 
     onUsageData: async (usageData) => {
       handed.push(usageData);
     },
+    ...(opts.running
+      ? {
+          onPartialUsageData: async (runningSum: UsageData) => {
+            opts.running!.push(runningSum);
+          },
+        }
+      : {}),
     ...(opts.noteArrivesAt === undefined
       ? {}
       : { absorbExitNotes: true, drainInjectedContext: () => notes.splice(0, notes.length) }),
@@ -581,11 +613,12 @@ async function handedOverBy(model: MockLanguageModelV3, opts: { noteArrivesAt?: 
 }
 
 describe('what a streamed turn hands its caller at its end', () => {
-  const stoppedOrRefused: EndOfTurn[] = [
+  const endsEarly: EndOfTurn[] = [
     'is stopped by its caller during its third step',
     'has its third request refused',
+    'has its third step break off in the middle of a read',
   ];
-  test.each(stoppedOrRefused)(
+  test.each(endsEarly)(
     'a turn that %s hands over the use of its two finished steps: tokens by kind, priced as the library prices it',
     async (end) => {
       const handed = await handedOverBy(modelThatPlays(TURN_THAT[end]));
@@ -657,6 +690,66 @@ describe('what a streamed turn hands its caller at its end', () => {
       expect(handedUsage.totalTokenUsage).toEqual(sumOf(counted));
       expect(handedUsage.steps?.map(tokensOf)).toEqual(counted);
       expect(handedUsage.totalRequestsToAssistant).toBe(3);
+    },
+    TIMEOUT
+  );
+
+  test(
+    'after each finished step the running sum is the sum of the steps finished so far, and the last one is the final sum',
+    async () => {
+      const running: UsageData[] = [];
+      const [finalSum] = await handedOverBy(modelThatPlays(TURN_THAT['ends normally']), { running });
+
+      const steps = [handedUse(FIRST_STEP), handedUse(SECOND_STEP), handedUse(THIRD_STEP)];
+      expect(running.map((sum) => sum.totalTokenUsage)).toEqual([
+        sumOf(steps.slice(0, 1)),
+        sumOf(steps.slice(0, 2)),
+        sumOf(steps),
+      ]);
+      expect(running.map((sum) => sum.totalRequestsToAssistant)).toEqual([1, 2, 3]);
+      expect(running[2].totalTokenUsage).toEqual(finalSum.totalTokenUsage);
+      expect(running[2].totalCostUsd).toEqual(finalSum.totalCostUsd);
+    },
+    TIMEOUT
+  );
+
+  test(
+    'the final sum is handed over after a running sum that is still in flight, never beside it',
+    async () => {
+      const stop = new AbortController();
+      const order: string[] = [];
+      const turn = await buildConversation([globTool]).generateStream({
+        messages: ['list the sources'],
+        model: modelThatPlays(TURN_THAT['is stopped by its caller during its third step']) as never,
+        abortSignal: stop.signal,
+        // The caller takes a while over each running sum.
+        onPartialUsageData: async (runningSum) => {
+          order.push(`running sum of ${runningSum.totalRequestsToAssistant} begins`);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          order.push(`running sum of ${runningSum.totalRequestsToAssistant} ends`);
+        },
+        onUsageData: async () => {
+          order.push('final sum');
+        },
+      });
+      // The caller stops the turn and leaves at the second step's end, while that step's running
+      // sum is still being handed over.
+      let stepEnds = 0;
+      for await (const part of turn.fullStream) {
+        if (part.type === 'step-finish' && ++stepEnds === 2) {
+          stop.abort();
+          break;
+        }
+      }
+      await turn.usage;
+
+      expect(order).toEqual([
+        'running sum of 1 begins',
+        'running sum of 1 ends',
+        'running sum of 2 begins',
+        'running sum of 2 ends',
+        'final sum',
+      ]);
     },
     TIMEOUT
   );

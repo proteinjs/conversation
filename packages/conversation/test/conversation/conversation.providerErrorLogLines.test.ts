@@ -4,6 +4,7 @@ import { APIError as OpenAiSdkError } from 'openai';
 import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
 import { Logger, Log } from '@proteinjs/logger';
 import { Conversation } from '../../src/Conversation';
+import { FinishedSteps } from '../../src/FinishedSteps';
 import { LlmTransportRetry } from '../../src/LlmTransportRetry';
 import { TransientProviderError } from '../../src/TransientProviderError';
 import { ProviderBillingError } from '../../src/ProviderBillingError';
@@ -428,7 +429,7 @@ describe('a provider error on a log line never carries the request, the response
           provider: string;
           modelString: string;
           abortSignal: AbortSignal;
-          onResult: (result: unknown) => void;
+          finished: FinishedSteps<object>;
         }): Promise<string | undefined>;
       };
       const conversation = new Conversation({
@@ -451,7 +452,7 @@ describe('a provider error on a log line never carries the request, the response
         provider: 'anthropic',
         modelString: 'claude-test',
         abortSignal: new AbortController().signal,
-        onResult: () => undefined,
+        finished: new FinishedSteps(),
       });
 
       expect(written.join('\n')).toContain('The round ended on an error');

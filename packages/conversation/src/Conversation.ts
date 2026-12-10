@@ -28,6 +28,7 @@ import {
   calculateUsageCostUsd,
 } from './UsageData';
 import type { ModelDataResolver } from './ModelData';
+import { FinishedSteps } from './FinishedSteps';
 import { resolveModel, routedProvider } from './resolveModel';
 import { EmptyDeltaMetadata } from './EmptyDeltaMetadata';
 import { LlmTransportRetry, type LlmTransportRetryActivity } from './LlmTransportRetry';
@@ -196,9 +197,11 @@ export type GenerateStreamParams = {
   onUsageData?: (usageData: UsageData) => Promise<void>;
   /**
    * Fired after EACH step (tool-call round) with the cumulative usage so far,
-   * for live in-flight token/cost display. The running sum reconciles exactly to
-   * the final `onUsageData` (which maps `result.totalUsage`). Only meaningful for
-   * multi-step requests — a single-step request fires this once, at the end.
+   * for live in-flight token/cost display. The running sum and the final `onUsageData`
+   * are worked out from the same record of the steps that finished, so a running sum
+   * never exceeds the final one, and the final one is handed over after every running
+   * one. Only meaningful for multi-step requests — a single-step request fires this
+   * once, at the end.
    */
   onPartialUsageData?: (usageData: UsageData) => Promise<void>;
   /**
@@ -657,17 +660,6 @@ type UsageStep = {
   content?: Array<{ type?: string; toolCallId?: string; error?: unknown }>;
 };
 
-/**
- * A round as the turn's accounting reads it (`generateStream`'s `roundResults`, summed by
- * `finalizeAcrossRounds`): the round's usage and its steps as {@link UsageStep}s. A `streamText`
- * result is one; the side utterance hands in its own — its steps carrying no tool call, since
- * nothing runs on that call ({@link Conversation.utter}).
- */
-type AccountedRound = {
-  totalUsage: PromiseLike<LanguageModelUsage>;
-  steps: PromiseLike<UsageStep[]>;
-};
-
 // ────────────────────────────────────────────────────────────────
 // Default constants
 // ────────────────────────────────────────────────────────────────
@@ -889,16 +881,13 @@ export class Conversation {
       stableSystemBlocks: built.stableSystemBlocks,
     };
 
-    // Cumulative per-step usage for live in-flight reporting. Each step (tool-call
-    // round) is a separate billed call, so summing step usage reconciles exactly
-    // to the final `result.totalUsage`.
-    let cumIn = 0;
-    let cumOut = 0;
-    let cumTotal = 0;
-    let cumCacheRead = 0;
-    let cumCacheWrite = 0;
-    let cumReason = 0;
-    let cumSteps = 0;
+    // WHAT THIS TURN HANDS OVER AS ITS USE: the steps its calls finished, each kept as it finishes
+    // (a round is a call, and so is a side request). The running sum after a step and the final
+    // sum at the turn's end are both worked out from this one record, so a turn that ends early
+    // (stopped by its caller, a later request refused, a stream that fails in the middle of a
+    // read) still hands over the use of every step it finished, once. A step that was still in
+    // flight states no use and is not counted.
+    const finished = new FinishedSteps<UsageStep>();
 
     // Stream liveness guard (2026-07-10 hang, root-caused live): a stream's connection can die
     // SILENTLY — no error, no end, zero open sockets — and the SDK's fullStream iterator then
@@ -931,8 +920,9 @@ export class Conversation {
     // first step and forces again.
     let turnHasFinishedStep = false;
 
-    const startCall = (callMessages: ModelMessage[], roundSignal?: AbortSignal, callRung: DispatchRung = rung) =>
-      streamText({
+    const startCall = (callMessages: ModelMessage[], roundSignal?: AbortSignal, callRung: DispatchRung = rung) => {
+      let call: ReturnType<FinishedSteps<UsageStep>['begin']> | undefined;
+      const round = streamText({
         model: callRung.model,
         messages: callMessages,
         tools: Object.keys(allTools).length > 0 ? allTools : undefined,
@@ -1034,39 +1024,33 @@ export class Conversation {
             ...(webSearchToolChoice && !firstStepOfTurn ? { toolChoice: 'auto' as const } : {}),
           };
         },
-        onStepFinish: params.onPartialUsageData
-          ? async (step) => {
-              const su = step.usage;
-              cumIn += su?.inputTokens ?? 0;
-              cumOut += su?.outputTokens ?? 0;
-              cumTotal += su?.totalTokens ?? (su?.inputTokens ?? 0) + (su?.outputTokens ?? 0);
-              cumCacheRead += su?.inputTokenDetails?.cacheReadTokens ?? 0;
-              cumCacheWrite += su?.inputTokenDetails?.cacheWriteTokens ?? 0;
-              cumReason += su?.outputTokenDetails?.reasoningTokens ?? 0;
-              cumSteps += 1;
-              const partial = this.mapSdkUsage(
-                {
-                  inputTokens: cumIn,
-                  outputTokens: cumOut,
-                  totalTokens: cumTotal,
-                  inputTokenDetails: { cacheReadTokens: cumCacheRead, cacheWriteTokens: cumCacheWrite },
-                  outputTokenDetails: { reasoningTokens: cumReason },
-                } as LanguageModelUsage,
+        // The finished step joins the turn's record first. The running sum, where the caller asked
+        // for one, is then worked out from the record and handed over: the sum and the count of
+        // requests so far, with no list of steps. The stream waits for this hook, so it ends only
+        // after the hand-over has returned.
+        onStepFinish: async (step) => {
+          call?.add(step);
+          if (params.onPartialUsageData) {
+            await params.onPartialUsageData(
+              this.mapSdkUsage(
+                finished.sum(),
                 modelString,
-                Array.from({ length: cumSteps }, () => ({}))
-              );
-              await params.onPartialUsageData!(partial);
-            }
-          : undefined,
+                finished.steps().map(() => ({}))
+              )
+            );
+          }
+        },
       });
+      call = finished.begin();
+      // The call's stream has ended when the client library's own read of it to the end returns,
+      // which it does at a close, a stop and a failure alike.
+      call.endsWith(round.consumeStream());
+      return round;
+    };
 
     // Every round gets its own controller so the thinking-phase restart (peekInjectedContext)
     // can abort ONE round without ending the turn.
     let roundController = new AbortController();
-    // Every round's accounting, in order — usage and tool invocations are summed over ALL of them
-    // as ONE logical response (see finalizeAcrossRounds); the side utterance's calls ride here
-    // too, for their usage alone (no tool call on those — nothing runs on a side utterance call).
-    const roundResults: AccountedRound[] = [];
     let liveResult: ReturnType<typeof startCall> | undefined;
     // The side utterance said over a transcript (plans/FREE_AGENT.md §M.3 part 5): one call over the
     // step's roster (nothing runnable on it) with the input's own ask; the line lands as ONE
@@ -1083,7 +1067,7 @@ export class Conversation {
         tools: allTools,
         transcript,
         inputs: [ask],
-        onResult: (r) => roundResults.push(r),
+        finished,
       });
       if (!line) {
         return;
@@ -1103,8 +1087,6 @@ export class Conversation {
       Promise.resolve(round.finishReason).catch(() => {});
       Promise.resolve((round as any).rawFinishReason).catch(() => {});
       Promise.resolve(round.response).catch(() => {});
-      Promise.resolve(round.totalUsage).catch(() => {});
-      roundResults.push(round);
       liveResult = round;
       latestStepMessages = roundMessages;
       return round;
@@ -1140,46 +1122,12 @@ export class Conversation {
     });
     const finalizeAcrossRounds = async () => {
       try {
-        const settled = await Promise.allSettled(
-          roundResults.map(async (r) => ({ usage: await r.totalUsage, steps: await r.steps }))
-        );
-        const rounds = settled
-          .filter((s): s is PromiseFulfilledResult<any> => s.status === 'fulfilled')
-          .map((s) => s.value);
-        // WHAT A TURN THAT ENDS EARLY REPORTS: a round whose stream ended before its closing part
-        // (the caller's signal stopped it, or a later request was refused) states no total of its
-        // own, so its use is the use of the steps it finished; a step still in flight states no
-        // use and is not counted. A round that states its own total is summed from that total
-        // alone, so no step is counted twice.
-        const uses: Array<LanguageModelUsage | undefined> = rounds.flatMap(({ usage, steps }) =>
-          Conversation.statesACount(usage) ? [usage] : (steps ?? []).map((step: UsageStep) => step.usage)
-        );
-        const summed = uses.reduce(
-          (acc, usage) => ({
-            inputTokens: acc.inputTokens + (usage?.inputTokens ?? 0),
-            outputTokens: acc.outputTokens + (usage?.outputTokens ?? 0),
-            totalTokens:
-              acc.totalTokens + (usage?.totalTokens ?? (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0)),
-            inputTokenDetails: {
-              cacheReadTokens: acc.inputTokenDetails.cacheReadTokens + (usage?.inputTokenDetails?.cacheReadTokens ?? 0),
-              cacheWriteTokens:
-                acc.inputTokenDetails.cacheWriteTokens + (usage?.inputTokenDetails?.cacheWriteTokens ?? 0),
-            },
-            outputTokenDetails: {
-              reasoningTokens:
-                acc.outputTokenDetails.reasoningTokens + (usage?.outputTokenDetails?.reasoningTokens ?? 0),
-            },
-          }),
-          {
-            inputTokens: 0,
-            outputTokens: 0,
-            totalTokens: 0,
-            inputTokenDetails: { cacheReadTokens: 0, cacheWriteTokens: 0 },
-            outputTokenDetails: { reasoningTokens: 0 },
-          }
-        );
-        const allSteps = rounds.flatMap(({ steps }) => steps ?? []);
-        const usage = this.mapSdkUsage(summed as LanguageModelUsage, modelString, allSteps, capturedInvocations);
+        // The final sum waits for nothing but the calls' streams to end, and a stream ends only
+        // after the hook at its last finished step has returned: so it is the sum of the whole
+        // record, handed over once, after every running one.
+        await finished.settled();
+        const allSteps = finished.steps();
+        const usage = this.mapSdkUsage(finished.sum(), modelString, allSteps, capturedInvocations);
         if (params.onUsageData) {
           await params.onUsageData(usage);
         }
@@ -1188,6 +1136,11 @@ export class Conversation {
           await this.buildToolInvocationsPromise({ steps: Promise.resolve(allSteps) }, capturedInvocations)
         );
       } catch (error) {
+        // A caller's usage callback that throws is said here; the turn's usage then reads as zeros.
+        this.logger.error({
+          message: 'The usage of a turn could not be handed over',
+          error: error instanceof Error ? error : new Error(String(error)),
+        });
         rejectUsage(error);
         resolveToolInvocations(capturedInvocations);
       }
@@ -1196,8 +1149,8 @@ export class Conversation {
     // Finalization fires exactly once, from whichever path completes the call:
     // - streaming consumers (fullStream) finalize when the combined generator ends;
     // - buffered consumers (generateResponse awaits the promises without touching fullStream)
-    //   finalize when round 1's usage resolves — boundary absorption doesn't apply to them
-    //   (there is no live stream to hold open), and without this they'd deadlock on the
+    //   finalize when the first round's stream has ended — boundary absorption doesn't apply to
+    //   them (there is no live stream to hold open), and without this they'd deadlock on the
     //   deferred usage promise.
     let finalized = false;
     let generatorStarted = false;
@@ -1208,18 +1161,11 @@ export class Conversation {
       finalized = true;
       void finalizeAcrossRounds();
     };
-    Promise.resolve(result.totalUsage).then(
-      () => {
-        if (!generatorStarted) {
-          finalizeOnce();
-        }
-      },
-      () => {
-        if (!generatorStarted) {
-          finalizeOnce();
-        }
+    void finished.settled().then(() => {
+      if (!generatorStarted) {
+        finalizeOnce();
       }
-    );
+    });
 
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const self = this;
@@ -1527,8 +1473,8 @@ export class Conversation {
           if (restartRequested) {
             // Nothing user-material streamed: re-plan the SAME response with the notes in hand —
             // one reshaped answer instead of a composed answer with the note's answer appended.
-            // The aborted round's promises reject with the abort; finalizeAcrossRounds already
-            // tolerates rejected rounds (allSettled).
+            // The aborted round finished no step, so it adds nothing to the turn's record of
+            // finished steps; its stream has ended, which is all the final sum waits for.
             // Close any reasoning block the abort cut mid-stream: without this, downstream
             // consumers never see the discarded round's reasoning-end and merge its thinking
             // into the restarted round's (one run-together reasoningSteps entry).
@@ -3977,29 +3923,6 @@ export class Conversation {
   // Usage processing
   // ────────────────────────────────────────────────────────────
 
-  /**
-   * Build a usage promise from a streaming result.
-   * Uses `totalUsage` (accumulated across all steps in a tool-call loop)
-   * and populates tool call stats from the steps.
-   */
-  private async buildUsagePromise(
-    result: {
-      totalUsage: PromiseLike<LanguageModelUsage>;
-      steps: PromiseLike<Array<{ toolCalls?: Array<{ toolName?: string }> }>>;
-    },
-    modelString: string,
-    params: GenerateStreamParams
-  ): Promise<UsageData> {
-    const [sdkUsage, steps] = await Promise.all([result.totalUsage, result.steps]);
-    const usage = this.mapSdkUsage(sdkUsage, modelString, steps);
-
-    if (params.onUsageData) {
-      await params.onUsageData(usage);
-    }
-
-    return usage;
-  }
-
   private async buildToolInvocationsPromise(
     result: {
       steps: PromiseLike<
@@ -4136,11 +4059,6 @@ export class Conversation {
    */
   private processAiSdkUsage(result: { usage: LanguageModelUsage }, modelString: string): UsageData {
     return this.mapSdkUsage(result.usage, modelString);
-  }
-
-  /** Whether a usage states any count at all: the total of a round that ended early states none. */
-  private static statesACount(usage?: LanguageModelUsage): boolean {
-    return usage?.inputTokens != null || usage?.outputTokens != null || usage?.totalTokens != null;
   }
 
   /**
@@ -4464,9 +4382,9 @@ export class Conversation {
    * price. The words the model reads are unchanged: the roster is the step's own; the ask is for
    * the line. No tool is runnable on this call (`execute` stripped —
    * {@link Conversation.unexecutableTools}): a tool-call answer is a missing line, logged, never
-   * a run — and never a call of the turn's: the round rides the turn's accounting for its usage
-   * alone (`onResult` — no `callsPerTool` count, no step tool row, no invocation for a call that
-   * never ran). The request does not say `toolChoice: 'none'` (it should — the choice is no part
+   * a run — and never a call of the turn's: its finished steps join the turn's record of finished
+   * steps for their usage alone (no `callsPerTool` count, no step tool row, no invocation for a
+   * call that never ran). The request does not say `toolChoice: 'none'` (it should — the choice is no part
    * of the cache key): through @ai-sdk/anthropic 3.0.128 the adapter answered `none` by dropping
    * the roster from the request (`prepareTools`), the very cache miss this envelope exists to
    * prevent; from 3.0.129 it sends `tool_choice: none` WITH the roster, and the floor here
@@ -4484,8 +4402,8 @@ export class Conversation {
     abortSignal: AbortSignal;
     /** The effort the line is asked at ({@link GenerateStreamParams.utteranceEffort}); absent = no level named. */
     utteranceEffort?: ReasoningEffort;
-    /** The call for the turn's accounting: its usage, its steps with no tool call on them. */
-    onResult: (round: AccountedRound) => void;
+    /** The turn's record of finished steps: this call's steps join it, with no tool call on them. */
+    finished: FinishedSteps<UsageStep>;
   }): Promise<string | undefined> {
     const request = Utterance.request(args.transcript, args.inputs);
     const tools = Conversation.unexecutableTools(args.tools);
@@ -4516,35 +4434,44 @@ export class Conversation {
     // Whether the model answered the ask with a tool call: nothing runs (no tool here can), and
     // the call has no line.
     let toolCallAnswer = false;
+    // The call has a controller of its own, joined to the turn's signal: the idle check its
+    // stream is read under stops THIS call when its connection goes silent, never the turn.
+    const ownController = new AbortController();
     try {
+      let call: ReturnType<FinishedSteps<UsageStep>['begin']> | undefined;
       const result = streamText({
         model: args.model,
         messages: request,
         tools,
         onError: this.streamErrorLine({ modelId: args.modelString, provider: args.provider }),
         maxRetries: 0,
-        abortSignal: args.abortSignal,
+        abortSignal: Conversation.anySignal([args.abortSignal, ownController.signal]),
+        // The provider's own heartbeats ride the stream as raw chunks, as on a round's call: they
+        // reset the idle check's timer and nothing else reads them. The request is unchanged.
+        includeRawChunks: true,
         providerOptions: this.buildProviderOptions(
           args.provider,
           { reasoningEffort: args.utteranceEffort },
           args.modelString
         ),
+        // The call's finished steps join the turn's record for their usage ALONE: nothing runs
+        // here, so a tool call the model drew anyway is no call of the turn's.
+        onStepFinish: (step) => call?.add({ usage: step.usage }),
       });
-      // The call rides the turn's accounting for its usage ALONE: nothing runs here, so a tool
-      // call the model drew anyway is no call of the turn's — its steps are handed in without
-      // one. Both promises are read at the turn's end, or never (a failed or aborted call
-      // rejects them — the SDK's NoOutputGeneratedError), so each carries a handler from here,
-      // as a round's do (startRound): no rejection goes unhandled in between.
-      const totalUsage = result.totalUsage;
-      Promise.resolve(totalUsage).catch(() => {});
-      const steps = Promise.resolve(result.steps).then((all) => all.map((step) => ({ usage: step.usage })));
-      steps.catch(() => {});
-      args.onResult({ totalUsage, steps });
+      call = args.finished.begin();
+      // The call's stream has ended when the client library's own read of it to the end returns,
+      // which it does at a close, a stop and a failure alike.
+      call.endsWith(result.consumeStream());
       Promise.resolve(result.response).catch(() => {});
       Promise.resolve(result.finishReason).catch(() => {});
       // A manual iterator: leaving the loop at the paragraph break must NOT close the stream (a
-      // `for await` break would), so the tail can drain behind the step that follows.
-      const iterator = (result.fullStream as AsyncIterable<any>)[Symbol.asyncIterator]();
+      // `for await` break would), so the tail can drain behind the step that follows. The whole
+      // call is read under the idle check, its tail too.
+      const iterator = this.guardStreamLiveness(
+        result.fullStream as AsyncIterable<any>,
+        ownController,
+        args.modelString
+      )[Symbol.asyncIterator]();
       for (let next = await iterator.next(); !next.done; next = await iterator.next()) {
         const part = next.value;
         if (part.type === 'text-delta') {
