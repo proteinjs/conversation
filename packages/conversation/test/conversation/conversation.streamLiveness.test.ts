@@ -1,4 +1,6 @@
+import { MockLanguageModelV3 } from 'ai/test';
 import { Conversation } from '../../src/Conversation';
+import type { UsageData } from '../../src/UsageData';
 import { fixtureModelData } from './fixtureModelData';
 
 /**
@@ -148,4 +150,49 @@ describe('Conversation stream liveness guard', () => {
     expect(collected).toHaveLength(parts.length);
     expect(controller.signal.aborted).toBe(false);
   });
+
+  test('a buffered read is under the guard too: a stream that goes silent ends it at the idle window, with that failure', async () => {
+    // Nothing ever arrives on the connection; it ends only when its call is stopped, as a
+    // provider's stream does (the read fails with an AbortError).
+    const silent = new MockLanguageModelV3({
+      doStream: async ({ abortSignal }) => ({
+        stream: new ReadableStream<any>({
+          start(controller) {
+            abortSignal?.addEventListener(
+              'abort',
+              () => controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+              { once: true }
+            );
+          },
+        }),
+      }),
+    });
+    const handed: UsageData[] = [];
+    const startedAt = Date.now();
+
+    const failure = await new Conversation({
+      modelData: fixtureModelData,
+      name: 'liveness-buffered-test',
+      logLevel: 'error',
+      limits: { enforceLimits: false },
+    })
+      .generateResponse({
+        messages: ['say something'],
+        model: silent as never,
+        onUsageData: async (usageData) => {
+          handed.push(usageData);
+        },
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error
+      );
+
+    // It ended, at the idle window and not long after, with the guard's own failure.
+    expect(failure?.message).toMatch(/stalled/);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(IDLE_MS);
+    expect(Date.now() - startedAt).toBeLessThan(IDLE_MS + 2_000);
+    // Its usage was handed over once: no step had finished.
+    expect(handed.map((usageData) => usageData.totalRequestsToAssistant)).toEqual([0]);
+  }, 10_000);
 });

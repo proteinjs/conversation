@@ -755,6 +755,17 @@ export class Conversation {
    * a run that must outlive one connection; nothing in the catalog needs it today.)
    */
   async generateStream(params: GenerateStreamParams): Promise<StreamResult> {
+    return this.openTurn(params, 'streamed');
+  }
+
+  /**
+   * The turn behind `generateStream` and `generateResponse`. A `streamed` turn is read by its
+   * caller through `fullStream`. A `buffered` turn has no reader, so the library reads its one
+   * round's stream itself, under the same idle check, and the answer's promises settle when that
+   * read ends: with the answer, or empty when the stream failed in the middle of a read or went
+   * silent (`generateResponse` then throws the failure that read met).
+   */
+  private async openTurn(params: GenerateStreamParams, read: 'streamed' | 'buffered'): Promise<StreamResult> {
     await this.ensureSkillsProcessed();
 
     const model = this.resolveModelInstance(params.model, params.onTransportRetry);
@@ -1168,6 +1179,34 @@ export class Conversation {
         finalizeOnce();
       }
     });
+
+    // THE BUFFERED READ ENDS WHEN ITS STREAM ENDS. Nobody reads the combined stream for a buffered
+    // consumer, so the library reads the round's stream to its end itself, under the same idle
+    // check as a streamed read, and keeps the failure that read met: a stream that fails in the
+    // middle of a read, or goes silent past the idle window, ends the read instead of leaving the
+    // answer's promises waiting without end.
+    const ownRead: Promise<{ failure?: unknown }> | undefined =
+      read === 'buffered'
+        ? (async () => {
+            try {
+              const parts = this.guardStreamLiveness(
+                result.fullStream,
+                livenessController,
+                modelString,
+                locallyExecutedToolNames
+              );
+              for await (const part of parts) {
+                void part;
+              }
+              return {};
+            } catch (failure) {
+              return { failure };
+            }
+          })()
+        : undefined;
+    /** A part of the answer, read at the stream's end: empty when the buffered read of the stream failed. */
+    const atTheEnd = <T>(empty: T, answer: () => Promise<T>): Promise<T> =>
+      ownRead ? ownRead.then(({ failure }) => (failure === undefined ? answer() : empty)) : answer();
 
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const self = this;
@@ -1836,19 +1875,21 @@ export class Conversation {
       // Lazy getters: only start consuming the AI SDK stream when accessed.
       // This prevents dual-consumption when the caller uses fullStream instead.
       get text() {
-        return (_textPromise ??= lazySafeText());
+        return (_textPromise ??= atTheEnd('', lazySafeText));
       },
       get reasoning() {
-        return (_reasoningPromise ??= lazySafeReasoning());
+        return (_reasoningPromise ??= atTheEnd('', lazySafeReasoning));
       },
       get sources() {
-        return (_sourcesPromise ??= lazySafeSources());
+        return (_sourcesPromise ??= atTheEnd([] as StreamSource[], lazySafeSources));
       },
       usage: safeUsage,
       toolInvocations: safeToolInvocations,
       // Read after the text settles (the same lazy read — never a second consumer of the stream).
+      // The failure a buffered read of the stream met itself comes first: the client library's
+      // error callback hears only a failure that arrives as a part of the stream.
       get failure() {
-        return (_textPromise ??= lazySafeText()).then(() => roundFailure);
+        return (_textPromise ??= atTheEnd('', lazySafeText)).then(async () => (await ownRead)?.failure ?? roundFailure);
       },
     };
   }
@@ -2198,10 +2239,12 @@ export class Conversation {
    * Non-streaming convenience: generates a text response and waits for completion. A round that
    * ended on an error with no answer — the provider refused the request (its 400 and clause), the
    * call was aborted — THROWS that error, as the streaming egress and the polling path do; an
-   * empty answer is only ever what the model said.
+   * empty answer is only ever what the model said. A stream that fails in the middle of a read,
+   * or goes silent past the idle window, ends the read the same way: the use of the steps that
+   * finished is handed over, then that failure is thrown.
    */
   async generateResponse(params: GenerateStreamParams): Promise<GenerateResponseResult> {
-    const stream = await this.generateStream(params);
+    const stream = await this.openTurn(params, 'buffered');
     const [text, reasoning, sources, usage, toolInvocations, failure] = await Promise.all([
       stream.text,
       stream.reasoning,

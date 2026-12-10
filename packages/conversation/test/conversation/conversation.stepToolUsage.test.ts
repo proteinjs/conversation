@@ -753,4 +753,31 @@ describe('what a streamed turn hands its caller at its end', () => {
     },
     TIMEOUT
   );
+
+  test('a buffered read whose third step breaks off in the middle of a read throws that failure, after the use of its two finished steps was handed over', async () => {
+    const handed: UsageData[] = [];
+    let handedWhenItThrew: number | undefined;
+    const failure = await buildConversation([globTool])
+      .generateResponse({
+        messages: ['list the sources'],
+        model: modelThatPlays(TURN_THAT['has its third step break off in the middle of a read']) as never,
+        onUsageData: async (usageData) => {
+          handed.push(usageData);
+        },
+      })
+      .then(
+        () => undefined,
+        (error: Error) => {
+          handedWhenItThrew = handed.length;
+          return error;
+        }
+      );
+
+    // The failure is the one the read of the stream met, and the hand-over came before it.
+    expect(failure?.message).toBe('socket hang up');
+    expect(handedWhenItThrew).toBe(1);
+    const finished = [handedUse(FIRST_STEP), handedUse(SECOND_STEP)];
+    expect(handed[0].totalTokenUsage).toEqual(sumOf(finished));
+    expect(handed[0].steps?.map(tokensOf)).toEqual(finished);
+  }, 10_000);
 });
