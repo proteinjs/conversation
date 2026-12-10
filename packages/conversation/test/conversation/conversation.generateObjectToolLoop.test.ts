@@ -347,6 +347,36 @@ describe('Conversation.generateObject tool loop — its use is handed over howev
   );
 
   test(
+    'a usage callback that throws at an early end does not hide the loop’s own failure',
+    async () => {
+      const conversation = new Conversation({
+        modelData: fixtureModelData,
+        name: 'generate-object-tool-loop-early-end',
+        logLevel: 'error',
+        limits: { enforceLimits: false },
+      });
+      const failure = await conversation
+        .generateObject<{ answer: string }>({
+          messages: ['Investigate, then answer.'],
+          model: loopThat('has its third request refused', new AbortController()) as never,
+          schema: answerSchema,
+          maxToolCalls: 5,
+          tools: [investigateTool],
+          onUsageData: async () => {
+            throw new Error('the caller could not keep it');
+          },
+        })
+        .then(
+          () => undefined,
+          (error: Error) => error
+        );
+
+      expect(failure?.message).toBe('The request was refused.');
+    },
+    TIMEOUT
+  );
+
+  test(
     'a loop that ends with its answer hands over the numbers it always did',
     async () => {
       const handed: UsageData[] = [];

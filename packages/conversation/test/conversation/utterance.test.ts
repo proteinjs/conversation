@@ -496,6 +496,71 @@ describe('the side utterance — one line said mid-round at the host’s ask (FR
       },
       TIMEOUT
     );
+
+    test(
+      'A SIDE CALL KEPT ALIVE: one whose provider sends keep-alives through a think longer than the idle window is not ended, and its line lands',
+      async () => {
+        /**
+         * A connection its provider keeps alive: a keep-alive event every 100 ms for `ms`, then
+         * the parts. As a provider's adapter does, only a call that asked for raw chunks is
+         * handed the keep-alives.
+         */
+        const keptAlive = (ms: number, parts: unknown[], rawChunks: boolean | undefined) =>
+          new ReadableStream<any>({
+            async start(controller) {
+              try {
+                controller.enqueue({ type: 'stream-start', warnings: [] });
+                for (let waited = 0; waited < ms; waited += 100) {
+                  await new Promise((resolve) => setTimeout(resolve, 100));
+                  if (rawChunks) {
+                    controller.enqueue({ type: 'raw', rawValue: { type: 'keepalive' } });
+                  }
+                }
+                parts.forEach((part) => controller.enqueue(part));
+                controller.close();
+              } catch {
+                // the call was ended while the provider was still thinking
+              }
+            },
+          });
+        const nudger = new Nudger();
+        const model = new MockLanguageModelV3({
+          doStream: async (options: CallOptions & { includeRawChunks?: boolean }) => {
+            if (Utterance.isRequest(options.prompt)) {
+              // The side call thinks for 500 ms, past the idle window of 300 ms, kept alive throughout.
+              return {
+                stream: keptAlive(
+                  500,
+                  [
+                    { type: 'text-start', id: 't1' },
+                    { type: 'text-delta', id: 't1', delta: LINE },
+                    { type: 'text-end', id: 't1' },
+                    { type: 'finish', finishReason: { unified: 'stop', raw: 'stop' }, usage },
+                  ],
+                  options.includeRawChunks
+                ),
+              };
+            }
+            if (!options.prompt.some((message) => message.role === 'tool')) {
+              setTimeout(() => nudger.push(NUDGE), 50);
+              return { stream: keptAlive(700, toolCallParts('tc-1', 'doWork').slice(1), options.includeRawChunks) };
+            }
+            return { stream: textStep('THE ANSWER') };
+          },
+        });
+        const result = await conversation('utterance-side-kept-alive', true).generateStream({
+          messages: ['compare sql and nosql'],
+          model: model as never,
+          ...new Inbox().params(),
+          sideUtterance: () => nudger.wait(),
+        });
+        const { text, parts } = await collect(result.fullStream);
+
+        expect(parts.filter((part) => part.type === 'side-utterance').map((part) => part.text)).toEqual([LINE]);
+        expect(text).toBe('THE ANSWER');
+      },
+      TIMEOUT
+    );
   });
 
   test(

@@ -775,9 +775,39 @@ describe('what a streamed turn hands its caller at its end', () => {
 
     // The failure is the one the read of the stream met, and the hand-over came before it.
     expect(failure?.message).toBe('socket hang up');
+    expect(handed).toHaveLength(1);
     expect(handedWhenItThrew).toBe(1);
     const finished = [handedUse(FIRST_STEP), handedUse(SECOND_STEP)];
     expect(handed[0].totalTokenUsage).toEqual(sumOf(finished));
     expect(handed[0].steps?.map(tokensOf)).toEqual(finished);
   }, 10_000);
+
+  test(
+    'a usage callback that throws at a turn’s end is said in the library’s log, and the turn’s usage then reads as zeros',
+    async () => {
+      const said: string[] = [];
+      const errors = jest.spyOn(console, 'error').mockImplementation((...parts: unknown[]) => {
+        said.push(parts.map(String).join(' '));
+      });
+      try {
+        const turn = await buildConversation([globTool]).generateStream({
+          messages: ['list the sources'],
+          model: modelThatPlays(TURN_THAT['ends normally']) as never,
+          onUsageData: async () => {
+            throw new Error('the caller could not keep it');
+          },
+        });
+        for await (const part of turn.fullStream) {
+          void part;
+        }
+        const usage = await turn.usage;
+
+        expect(usage.totalTokenUsage.totalTokens).toBe(0);
+        expect(said.join('\n')).toContain('The usage of a turn could not be handed over');
+      } finally {
+        errors.mockRestore();
+      }
+    },
+    TIMEOUT
+  );
 });

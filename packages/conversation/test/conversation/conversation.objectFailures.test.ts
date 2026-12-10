@@ -284,6 +284,12 @@ describe('generateObject: a structured answer that was not the object is a typed
       expect(handed[0].totalTokenUsage).toMatchObject({ inputTokens: 1258, outputTokens: 12, totalTokens: 1270 });
       expect(handed[0].totalRequestsToAssistant).toBe(1);
       expect(handed[0].totalCostUsd.totalUsd).toBeGreaterThan(0);
+
+      // A usage callback that throws there does not hide the typed error.
+      const stillTyped = await generateAgainst(model, undefined, async () => {
+        throw new Error('the caller could not keep it');
+      });
+      expect(ObjectParseError.isInstance(stillTyped)).toBe(true);
     },
     TIMEOUT
   );
