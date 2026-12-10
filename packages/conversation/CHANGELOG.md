@@ -3,6 +3,21 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [6.20.12](https://github.com/proteinjs/conversation/compare/@proteinjs/conversation@6.20.11...@proteinjs/conversation@6.20.12) (2026-12-10)
+
+
+### Bug Fixes
+
+* **conversation:** a call hands over the use of its finished steps at every end ([23bf735](https://github.com/proteinjs/conversation/commit/23bf735bb251269ed80eefb60f757c1d89201a9b))
+* **conversation:** a step run again on another model is priced at that model's price ([5b32cf7](https://github.com/proteinjs/conversation/commit/5b32cf7f4680822d1aebb4c2ad1805a3979068a7))
+* **conversation:** a turn that ends early reports the use of its finished steps ([486381b](https://github.com/proteinjs/conversation/commit/486381b46822bae4ba4c700b3446eead674c27c8))
+* **conversation:** generateObject hands over its use before it throws ([f6ca2da](https://github.com/proteinjs/conversation/commit/f6ca2da66f7089b62fb1a3f08f62642d776f42fa))
+* **conversation:** generateResponse throws when its stream fails or goes silent ([4812365](https://github.com/proteinjs/conversation/commit/4812365d35f61c105b768959fed6692332d17f03))
+
+
+
+
+
 ## [6.20.11](https://github.com/proteinjs/conversation/compare/@proteinjs/conversation@6.20.10...@proteinjs/conversation@6.20.11) (2026-11-24)
 
 
