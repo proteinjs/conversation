@@ -1035,13 +1035,15 @@ export class Conversation {
               this.mapSdkUsage(
                 finished.sum(),
                 modelString,
-                finished.steps().map(() => ({}))
+                finished.steps().map(() => ({})),
+                undefined,
+                finished.byModel()
               )
             );
           }
         },
       });
-      call = finished.begin();
+      call = finished.begin(callRung.modelString);
       // The call's stream has ended when the client library's own read of it to the end returns,
       // which it does at a close, a stop and a failure alike.
       call.endsWith(round.consumeStream());
@@ -1127,7 +1129,7 @@ export class Conversation {
         // record, handed over once, after every running one.
         await finished.settled();
         const allSteps = finished.steps();
-        const usage = this.mapSdkUsage(finished.sum(), modelString, allSteps, capturedInvocations);
+        const usage = this.mapSdkUsage(finished.sum(), modelString, allSteps, capturedInvocations, finished.byModel());
         if (params.onUsageData) {
           await params.onUsageData(usage);
         }
@@ -3977,32 +3979,39 @@ export class Conversation {
      * only. A capture's `data` is the tool's whole return BEFORE the per-result ceiling; the
      * sizes come from the step itself (see `stepToolUsage`).
      */
-    capturedInvocations?: ToolInvocationResult[]
+    capturedInvocations?: ToolInvocationResult[],
+    /**
+     * The same use told apart by the model each call ran on, with the model of each step in
+     * `steps` (see `FinishedSteps.byModel`). Where a model other than `modelString` ran (a step
+     * one model refused and another ran again), each model's steps are priced at that model's
+     * price. Absent, or with `modelString` alone, everything is priced at `modelString`'s price.
+     * The usage names `modelString` either way.
+     */
+    byModel?: { sums: Array<{ model: string; usage: LanguageModelUsage }>; stepModels: string[] }
   ): UsageData {
-    const inputTokens = sdkUsage?.inputTokens ?? 0;
-    const outputTokens = sdkUsage?.outputTokens ?? 0;
-    const totalTokens = sdkUsage?.totalTokens ?? inputTokens + outputTokens;
-
-    // AI SDK v6 provides structured token details. cacheReadTokens (cheap) and
-    // cacheWriteTokens (premium, e.g. Anthropic cache_creation) are both carved
-    // out of inputTokens and priced differently in calculateUsageCostUsd.
-    const cachedInputTokens = sdkUsage?.inputTokenDetails?.cacheReadTokens ?? 0;
-    const cacheWriteTokens = sdkUsage?.inputTokenDetails?.cacheWriteTokens ?? 0;
-    const reasoningTokens = sdkUsage?.outputTokenDetails?.reasoningTokens ?? 0;
-
-    const tokenUsage: TokenUsage = {
-      inputTokens,
-      cachedInputTokens,
-      cacheWriteTokens,
-      reasoningTokens,
-      outputTokens,
-      totalTokens,
-    };
+    const tokenUsage = Conversation.tokenUsageOf(sdkUsage);
 
     // Count steps as individual requests to the assistant
     const stepCount = steps?.length ?? 1;
     const acc = new UsageDataAccumulator({ model: modelString as TiktokenModel, modelData: this.params.modelData });
     acc.addTokenUsage(tokenUsage);
+    // EACH MODEL'S STEPS AT THAT MODEL'S PRICE: the price of the whole is the sum, model by model,
+    // of that model's use at that model's price. One model is the computation above, untouched.
+    const priceByModel = byModel?.sums.some((sum) => sum.model !== modelString)
+      ? byModel.sums
+          .map((sum) =>
+            calculateUsageCostUsd(sum.model, Conversation.tokenUsageOf(sum.usage), {
+              modelData: this.params.modelData,
+            })
+          )
+          .reduce((total, cost) => ({
+            inputUsd: total.inputUsd + cost.inputUsd,
+            cachedInputUsd: total.cachedInputUsd + cost.cachedInputUsd,
+            reasoningUsd: total.reasoningUsd + cost.reasoningUsd,
+            outputUsd: total.outputUsd + cost.outputUsd,
+            totalUsd: total.totalUsd + cost.totalUsd,
+          }))
+      : undefined;
 
     // Populate tool call stats from steps
     const callsPerTool: Record<string, number> = {};
@@ -4020,7 +4029,9 @@ export class Conversation {
     // steps that CARRY usage are listed — the partial-usage path fabricates step placeholders
     // with none, and a fabricated zero row would read as a real request.
     const stepUsages: StepUsage[] = [];
+    let index = -1;
     for (const step of steps ?? []) {
+      index++;
       const su = step.usage;
       if (!su) {
         continue;
@@ -4040,17 +4051,38 @@ export class Conversation {
         toolCalls: step.toolCalls?.length ?? 0,
         tools: Conversation.stepToolUsage(step, capturedInvocations),
         // The step's OWN usage, priced as the accumulator prices the sum — never the summed usage
-        // (every step would then carry the whole call's price).
-        costUsd: calculateUsageCostUsd(modelString, stepTokens, { modelData: this.params.modelData }).totalUsd,
+        // (every step would then carry the whole call's price) — at the price of the model the
+        // step ran on.
+        costUsd: calculateUsageCostUsd(byModel?.stepModels[index] ?? modelString, stepTokens, {
+          modelData: this.params.modelData,
+        }).totalUsd,
       });
     }
 
     return {
       ...acc.usageData,
+      ...(priceByModel ? { initialRequestCostUsd: priceByModel, totalCostUsd: priceByModel } : {}),
       totalRequestsToAssistant: stepCount,
       callsPerTool,
       totalToolCalls,
       ...(stepUsages.length > 0 ? { steps: stepUsages } : {}),
+    };
+  }
+
+  /** A use as the client library states it, as the counts a `UsageData` carries (an unstated count is zero). */
+  private static tokenUsageOf(sdkUsage: LanguageModelUsage | undefined): TokenUsage {
+    const inputTokens = sdkUsage?.inputTokens ?? 0;
+    const outputTokens = sdkUsage?.outputTokens ?? 0;
+    return {
+      inputTokens,
+      // AI SDK v6 provides structured token details. cacheReadTokens (cheap) and
+      // cacheWriteTokens (premium, e.g. Anthropic cache_creation) are both carved
+      // out of inputTokens and priced differently in calculateUsageCostUsd.
+      cachedInputTokens: sdkUsage?.inputTokenDetails?.cacheReadTokens ?? 0,
+      cacheWriteTokens: sdkUsage?.inputTokenDetails?.cacheWriteTokens ?? 0,
+      reasoningTokens: sdkUsage?.outputTokenDetails?.reasoningTokens ?? 0,
+      outputTokens,
+      totalTokens: sdkUsage?.totalTokens ?? inputTokens + outputTokens,
     };
   }
 
@@ -4458,7 +4490,7 @@ export class Conversation {
         // here, so a tool call the model drew anyway is no call of the turn's.
         onStepFinish: (step) => call?.add({ usage: step.usage }),
       });
-      call = args.finished.begin();
+      call = args.finished.begin(args.modelString);
       // The call's stream has ended when the client library's own read of it to the end returns,
       // which it does at a close, a stop and a failure alike.
       call.endsWith(result.consumeStream());

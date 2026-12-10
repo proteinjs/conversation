@@ -73,7 +73,7 @@
   "removes": [],
   "section": {
     "heading": "## Usage — A call reports the use of its finished steps however it ends",
-    "text": "- **Use of a call that ends early** A turn whose stream fails in the middle of a read, or whose side request goes silent, now reports the use of its finished steps once, as a stopped or refused turn does.",
+    "text": "- **Use of a call that ends early** A turn whose stream fails in the middle of a read, or whose side request goes silent, now reports the use of its finished steps once, as a stopped or refused turn does.\n- **Price of a step run again on another model** A step that one model refuses and another runs again is priced at the price of the model it ran on.",
     "smoke": [
       "- NOT RUN: Stop a turn after it has finished a few steps, then read its usage: the total is the sum of the steps it lists."
     ]

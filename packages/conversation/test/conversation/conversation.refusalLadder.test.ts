@@ -3,7 +3,9 @@ import { Conversation, type RefusedStep, type StreamPart } from '../../src/Conve
 import { ConversationSkill } from '../../src/ConversationSkill';
 import { Function } from '../../src/Function';
 import { MessageModerator } from '../../src/history/MessageModerator';
-import { fixtureModelData } from './fixtureModelData';
+import type { ModelDataResolver } from '../../src/ModelData';
+import type { UsageData } from '../../src/UsageData';
+import { fixtureModelData, modelDataFromRows } from './fixtureModelData';
 
 /**
  * `GenerateStreamParams.refusalLadder` — a model step the provider REFUSES (the SDK's
@@ -105,7 +107,18 @@ function buildSkill(fn: Function): ConversationSkill {
   };
 }
 
-function buildConversation(): { conversation: Conversation; toolCalls: () => number } {
+/** Two models at two prices: the first costs twice the second, in and out (USD per million tokens). */
+const TWO_PRICES = modelDataFromRows({
+  standard: {
+    'claude-first': { inputUsdPer1M: 10, outputUsdPer1M: 50 },
+    'claude-second': { inputUsdPer1M: 5, outputUsdPer1M: 25 },
+  },
+});
+
+function buildConversation(modelData: ModelDataResolver = fixtureModelData): {
+  conversation: Conversation;
+  toolCalls: () => number;
+} {
   let toolCalls = 0;
   const workTool: Function = {
     definition: {
@@ -119,7 +132,7 @@ function buildConversation(): { conversation: Conversation; toolCalls: () => num
     },
   };
   const conversation = new Conversation({
-    modelData: fixtureModelData,
+    modelData,
     name: 'refusal-ladder-test',
     logLevel: 'error',
     limits: { enforceLimits: false },
@@ -159,7 +172,8 @@ describe('Conversation.generateStream — the refusal ladder', () => {
       const first = scriptedModel('claude-first', ['tool', 'refuse']);
       const second = scriptedModel('claude-second', [{ text: 'done' }]);
       const asked: RefusedStep[] = [];
-      const { conversation, toolCalls } = buildConversation();
+      const { conversation, toolCalls } = buildConversation(TWO_PRICES);
+      const runningSums: UsageData[] = [];
 
       const result = await conversation.generateStream({
         messages: ['do the work'],
@@ -167,6 +181,9 @@ describe('Conversation.generateStream — the refusal ladder', () => {
         refusalLadder: (refused) => {
           asked.push(refused);
           return second as never;
+        },
+        onPartialUsageData: async (sum) => {
+          runningSums.push(sum);
         },
       });
       const { parts, text } = await drain(result);
@@ -219,6 +236,31 @@ describe('Conversation.generateStream — the refusal ladder', () => {
       // Usage covers both rungs' requests.
       const usageData = await result.usage;
       expect(usageData.totalRequestsToAssistant).toBe(3);
+      // EACH MODEL'S STEPS ARE PRICED AT THAT MODEL'S PRICE. Every request states one token in and
+      // one out: the first model's two requests (the tool step and the refused step) cost
+      // (10 + 50) a million each, the second model's one request costs (5 + 25) a million.
+      const millionths = (usd: number) => Math.round(usd * 1e9) / 1e3;
+      expect(usageData.steps?.map((step) => millionths(step.costUsd))).toEqual([60, 60, 30]);
+      expect(millionths(usageData.totalCostUsd.totalUsd)).toBe(60 + 60 + 30);
+      expect(millionths(usageData.totalCostUsd.inputUsd)).toBe(10 + 10 + 5);
+      expect(millionths(usageData.totalCostUsd.outputUsd)).toBe(50 + 50 + 25);
+      // The running sum after each finished step is priced the same way.
+      expect(runningSums.map((sum) => millionths(sum.totalCostUsd.totalUsd))).toEqual([60, 120, 150]);
+      // The usage still names the model first asked for.
+      expect(usageData.model).toBe('claude-first');
+
+      // A TURN WITH NO RERUN IS PRICED AS IT ALWAYS WAS: the same two prices in hand, the first
+      // model answers by itself, and its two requests cost (10 + 50) a million each.
+      const alone = scriptedModel('claude-first', ['tool', { text: 'done' }]);
+      const unasked = await buildConversation(TWO_PRICES).conversation.generateStream({
+        messages: ['do the work'],
+        model: alone as never,
+        refusalLadder: () => second as never,
+      });
+      await drain(unasked);
+      const noRerun = await unasked.usage;
+      expect(noRerun.steps?.map((step) => millionths(step.costUsd))).toEqual([60, 60]);
+      expect(millionths(noRerun.totalCostUsd.totalUsd)).toBe(60 + 60);
     },
     TIMEOUT
   );

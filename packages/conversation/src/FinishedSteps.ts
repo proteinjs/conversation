@@ -15,15 +15,16 @@ import type { LanguageModelUsage } from 'ai';
  * A step that was still in flight when its call ended states no use and is not in the record.
  */
 export class FinishedSteps<Step extends { usage?: LanguageModelUsage }> {
-  private readonly calls: Array<{ steps: Step[]; ended: Promise<void> }> = [];
+  private readonly calls: Array<{ model: string; steps: Step[]; ended: Promise<void> }> = [];
 
   /**
-   * A call begins. Its steps are listed after those of every call begun before it. `add` takes
-   * each step as it finishes; `endsWith` takes what settles when the call's stream has ended.
+   * A call to `model` begins. Its steps are listed after those of every call begun before it.
+   * `add` takes each step as it finishes; `endsWith` takes what settles when the call's stream has
+   * ended.
    */
-  begin(): { add: (step: Step) => void; endsWith: (streamEnd: PromiseLike<unknown>) => void } {
+  begin(model: string): { add: (step: Step) => void; endsWith: (streamEnd: PromiseLike<unknown>) => void } {
     let streamEnded!: () => void;
-    const call = { steps: [] as Step[], ended: new Promise<void>((resolve) => (streamEnded = resolve)) };
+    const call = { model, steps: [] as Step[], ended: new Promise<void>((resolve) => (streamEnded = resolve)) };
     this.calls.push(call);
     return {
       add: (step) => {
@@ -49,7 +50,37 @@ export class FinishedSteps<Step extends { usage?: LanguageModelUsage }> {
    * For a call that ended normally this is the total the client library states for it.
    */
   sum(): LanguageModelUsage {
-    const summed = this.calls
+    return FinishedSteps.sumOf(this.calls);
+  }
+
+  /**
+   * The same use told apart by the model each call ran on, with the model of each listed step: a
+   * step that one model refused and another ran again is priced at its own model's price.
+   * `sums` holds each model's use in the order the models first ran; `stepModels` goes with
+   * `steps()`, entry for entry.
+   */
+  byModel(): { sums: Array<{ model: string; usage: LanguageModelUsage }>; stepModels: string[] } {
+    const models = this.calls.map((call) => call.model).filter((model, at, all) => all.indexOf(model) === at);
+    return {
+      sums: models.map((model) => ({
+        model,
+        usage: FinishedSteps.sumOf(this.calls.filter((call) => call.model === model)),
+      })),
+      stepModels: this.calls.flatMap((call) => call.steps.map(() => call.model)),
+    };
+  }
+
+  /** Settles when every call begun, those begun while it waited too, has seen its stream end. */
+  async settled(): Promise<void> {
+    let seen: number;
+    do {
+      seen = this.calls.length;
+      await Promise.all(this.calls.map((call) => call.ended));
+    } while (this.calls.length !== seen);
+  }
+
+  private static sumOf(calls: Array<{ steps: Array<{ usage?: LanguageModelUsage }> }>): LanguageModelUsage {
+    const summed = calls
       .map((call) => call.steps.reduce<StatedCounts>(FinishedSteps.addStep, {}))
       .reduce<SummedCounts>(
         (acc, call) => ({
@@ -73,15 +104,6 @@ export class FinishedSteps<Step extends { usage?: LanguageModelUsage }> {
         }
       );
     return summed as LanguageModelUsage;
-  }
-
-  /** Settles when every call begun, those begun while it waited too, has seen its stream end. */
-  async settled(): Promise<void> {
-    let seen: number;
-    do {
-      seen = this.calls.length;
-      await Promise.all(this.calls.map((call) => call.ended));
-    } while (this.calls.length !== seen);
   }
 
   private static addStep(sum: StatedCounts, step: { usage?: LanguageModelUsage }): StatedCounts {
