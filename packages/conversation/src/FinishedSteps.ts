@@ -54,20 +54,13 @@ export class FinishedSteps<Step extends { usage?: LanguageModelUsage }> {
   }
 
   /**
-   * The same use told apart by the model each call ran on, with the model of each listed step: a
-   * step that one model refused and another ran again is priced at its own model's price.
-   * `sums` holds each model's use in the order the models first ran; `stepModels` goes with
-   * `steps()`, entry for entry.
+   * Every request finished so far with the model it ran on and the use it stated, in the order of
+   * `steps()`, entry for entry: what a price is worked out from. A price may depend on the size of
+   * one request's prompt, and a step that one model refused and another ran again is priced at its
+   * own model's price, so each request is priced by itself and the prices are added in this order.
    */
-  byModel(): { sums: Array<{ model: string; usage: LanguageModelUsage }>; stepModels: string[] } {
-    const models = this.calls.map((call) => call.model).filter((model, at, all) => all.indexOf(model) === at);
-    return {
-      sums: models.map((model) => ({
-        model,
-        usage: FinishedSteps.sumOf(this.calls.filter((call) => call.model === model)),
-      })),
-      stepModels: this.calls.flatMap((call) => call.steps.map(() => call.model)),
-    };
+  requests(): Array<{ model: string; usage?: LanguageModelUsage }> {
+    return this.calls.flatMap((call) => call.steps.map((step) => ({ model: call.model, usage: step.usage })));
   }
 
   /** Settles when every call begun, those begun while it waited too, has seen its stream end. */

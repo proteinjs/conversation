@@ -16,6 +16,19 @@ export type TokenUsage = {
   totalTokens: number;
 };
 
+/** One size step of a model's price, as the vendor publishes it. */
+export type PromptSizeStep = {
+  /**
+   * The first input count these rates apply to: the request's whole prompt as the vendor counts it,
+   * with tokens read from a cache and tokens written to one included.
+   */
+  fromInputTokens: number;
+  inputUsdPer1M: number;
+  cachedInputUsdPer1M?: number;
+  cacheWriteUsdPer1M?: number;
+  outputUsdPer1M: number;
+};
+
 export type ModelApiCost = {
   /** USD per 1M input tokens */
   inputUsdPer1M: number;
@@ -25,6 +38,11 @@ export type ModelApiCost = {
   cacheWriteUsdPer1M?: number;
   /** USD per 1M output tokens */
   outputUsdPer1M: number;
+  /**
+   * The vendor's prices by the size of a prompt, in rising order of size. A request whose input is at or over a
+   * step's size is priced WHOLE at that step's rates. Left out: every size is priced at the rates above.
+   */
+  promptSizeSteps?: PromptSizeStep[];
   /**
    * The picture arms — present only on a model that makes pictures, and read only by
    * `ImageCostCalculator`. A vendor that bills pictures by the token carries the `image*` rates
@@ -96,9 +114,10 @@ export type StepUsage = TokenUsage & {
   /** The step's tool calls in call order — one entry per call; empty for a step that called none. */
   tools: StepToolUsage[];
   /**
-   * The USD cost of the step's OWN token usage, priced exactly as `totalCostUsd` prices the sum
-   * (`calculateUsageCostUsd` with the same pricing data) — Σ over `steps` reconciles to
-   * `totalCostUsd.totalUsd`. 0 for an unpriced model, as the totals are.
+   * The USD cost of the step's OWN token usage (`calculateUsageCostUsd` with the usage's pricing data,
+   * at the price of the model the step ran on). `totalCostUsd` is the sum of every request's own
+   * price, so Σ over `steps` reconciles to `totalCostUsd.totalUsd` wherever every request is listed.
+   * 0 for an unpriced model, as the totals are.
    */
   costUsd: number;
 };
@@ -352,9 +371,28 @@ const normalizeServiceTierForPricing = (serviceTier?: string): UsagePricingTier 
 };
 
 /**
+ * The rates one request is priced at: those of the row's highest size step whose first input count the
+ * request's input has reached, or the row's own where it holds no step or the input is under every one.
+ */
+const ratesAtPromptSize = (pricing: ModelApiCost, inputTokens: number): Omit<PromptSizeStep, 'fromInputTokens'> => {
+  let rates: Omit<PromptSizeStep, 'fromInputTokens'> = pricing;
+  let reached = 0;
+  for (const step of pricing.promptSizeSteps ?? []) {
+    if (step.fromInputTokens <= inputTokens && step.fromInputTokens >= reached) {
+      rates = step;
+      reached = step.fromInputTokens;
+    }
+  }
+  return rates;
+};
+
+/**
  * Compute the USD cost of one request's token usage from the pricing row the
  * given {@link ModelDataResolver} resolves for `model` (pricing DATA lives
- * with the resolver's owner; this function owns only the math). Returns the
+ * with the resolver's owner; this function owns only the math). ONE request:
+ * a row may price by the size of a prompt ({@link PromptSizeStep}), so the
+ * summed usage of several requests is never priced here as if it were one —
+ * a caller adds up each request's own price. Returns the
  * explicit all-zero cost when the resolver has no row for the model — callers
  * distinguish that "unpriced" case via the resolver (e.g. a `priced` flag on
  * the ledger), never by a fabricated price.
@@ -384,6 +422,8 @@ export const calculateUsageCostUsd = (
   const output = Number.isFinite(tokenUsage.outputTokens) ? Number(tokenUsage.outputTokens) : 0;
 
   const inputTokens = Math.max(0, input);
+  // The request is priced WHOLE at the rates of its prompt's size: the row's own, or a size step's.
+  const rates = ratesAtPromptSize(pricing, inputTokens);
   const cachedInputTokens = Math.max(0, cachedInput);
   const cacheWriteTokens = Math.max(0, cacheWrite);
   // Both cache reads and cache writes are carved out of inputTokens; whatever
@@ -392,21 +432,18 @@ export const calculateUsageCostUsd = (
   const reasoningTokens = Math.max(0, reasoning);
   const outputTokens = Math.max(0, output);
 
-  const cachedRate =
-    typeof pricing.cachedInputUsdPer1M === 'number' ? pricing.cachedInputUsdPer1M : pricing.inputUsdPer1M;
+  // A cache rate the chosen rates leave out is their own input rate: a row's, or a size step's.
+  const cachedRate = typeof rates.cachedInputUsdPer1M === 'number' ? rates.cachedInputUsdPer1M : rates.inputUsdPer1M;
   // Cache writes cost a PREMIUM over fresh input (e.g. Anthropic 5-min cache = 1.25x).
   // Fall back to the full input rate where a model has no distinct write rate.
-  const cacheWriteRate =
-    typeof pricing.cacheWriteUsdPer1M === 'number' ? pricing.cacheWriteUsdPer1M : pricing.inputUsdPer1M;
+  const cacheWriteRate = typeof rates.cacheWriteUsdPer1M === 'number' ? rates.cacheWriteUsdPer1M : rates.inputUsdPer1M;
 
   const inputUsd =
-    (nonCachedInputTokens * pricing.inputUsdPer1M +
-      cachedInputTokens * cachedRate +
-      cacheWriteTokens * cacheWriteRate) /
+    (nonCachedInputTokens * rates.inputUsdPer1M + cachedInputTokens * cachedRate + cacheWriteTokens * cacheWriteRate) /
     TOKENS_PER_1M;
   const cachedInputUsd = (cachedInputTokens * cachedRate) / TOKENS_PER_1M;
-  const reasoningUsd = (reasoningTokens * pricing.outputUsdPer1M) / TOKENS_PER_1M;
-  const outputUsd = (outputTokens * pricing.outputUsdPer1M) / TOKENS_PER_1M;
+  const reasoningUsd = (reasoningTokens * rates.outputUsdPer1M) / TOKENS_PER_1M;
+  const outputUsd = (outputTokens * rates.outputUsdPer1M) / TOKENS_PER_1M;
   // total = input + output ONLY. `inputUsd` already folds in cached + cache-write;
   // `reasoningUsd` is already inside `outputUsd` (providers count reasoning within
   // output_tokens). Adding either would double-count. Full precision is retained

@@ -1,7 +1,7 @@
 import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
 import { Conversation } from '../../src/Conversation';
 import { Function } from '../../src/Function';
-import type { UsageData } from '../../src/UsageData';
+import type { ModelApiCost, UsageData } from '../../src/UsageData';
 import { fixtureModelData } from './fixtureModelData';
 
 /**
@@ -60,20 +60,20 @@ const answerSchema = {
   required: ['answer'],
 };
 
-/** Stream step: one investigate tool call. */
-const streamToolCallStep = (id: string) =>
+/** Stream step: one investigate tool call. It states `stated` as its use (the suite's one use, unless a case names the step's own). */
+const streamToolCallStep = (id: string, stated = usage) =>
   convertArrayToReadableStream([
     { type: 'stream-start' as const, warnings: [] },
     { type: 'tool-call' as const, toolCallId: id, toolName: 'investigate', input: '{}' },
-    { type: 'finish' as const, finishReason: { unified: 'tool-calls' as const, raw: 'tool_use' }, usage },
+    { type: 'finish' as const, finishReason: { unified: 'tool-calls' as const, raw: 'tool_use' }, usage: stated },
   ]);
 
 /** Stream step: the closing submit_result call. */
-const streamSubmitStep = (id: string) =>
+const streamSubmitStep = (id: string, stated = usage) =>
   convertArrayToReadableStream([
     { type: 'stream-start' as const, warnings: [] },
     { type: 'tool-call' as const, toolCallId: id, toolName: 'submit_result', input: '{"answer":"42"}' },
-    { type: 'finish' as const, finishReason: { unified: 'tool-calls' as const, raw: 'tool_use' }, usage },
+    { type: 'finish' as const, finishReason: { unified: 'tool-calls' as const, raw: 'tool_use' }, usage: stated },
   ]);
 
 /**
@@ -409,6 +409,57 @@ describe('Conversation.generateObject tool loop — its use is handed over howev
         outputTokens: 200,
         totalTokens: 1_200,
       });
+      expect(result.usage.totalRequestsToAssistant).toBe(1);
+      expect('steps' in result.usage).toBe(false);
+    },
+    TIMEOUT
+  );
+
+  test(
+    'a loop’s price is the sum of its requests’ own prices, each at the rates of its own prompt’s size; it still lists no step and says one request',
+    async () => {
+      // A row with one size step: from 200,000 input tokens a whole request costs twice the row's own rates.
+      const sizeStepRow: ModelApiCost = {
+        inputUsdPer1M: 2.0,
+        outputUsdPer1M: 6.0,
+        promptSizeSteps: [{ fromInputTokens: 200_000, inputUsdPer1M: 4.0, outputUsdPer1M: 12.0 }],
+      };
+      // The first request is under the step (150,000 in) and the second is over it (250,000 in); each writes 100 out.
+      const stated = (inputTokens: number) => ({
+        inputTokens: { total: inputTokens, noCache: inputTokens, cacheRead: 0, cacheWrite: 0 },
+        outputTokens: { total: 100, text: 100, reasoning: 0 },
+      });
+      let requests = 0;
+      const model = new MockLanguageModelV3({
+        doStream: async () => {
+          requests++;
+          return {
+            stream:
+              requests === 1 ? streamToolCallStep('tc-1', stated(150_000)) : streamSubmitStep('tc-2', stated(250_000)),
+          };
+        },
+      });
+      const conversation = new Conversation({
+        modelData: { pricing: () => sizeStepRow },
+        name: 'generate-object-tool-loop-size-step',
+        logLevel: 'error',
+        limits: { enforceLimits: false },
+      });
+      const result = await conversation.generateObject<{ answer: string }>({
+        messages: ['Investigate, then answer.'],
+        model: model as never,
+        schema: answerSchema,
+        maxToolCalls: 5,
+        tools: [investigateTool],
+      });
+
+      expect(result.object).toEqual({ answer: '42' });
+      expect(result.usage.totalTokenUsage).toMatchObject({ inputTokens: 400_000, outputTokens: 200 });
+      // 150,000 at 2.0 and 100 at 6.0, then 250,000 at 4.0 and 100 at 12.0. Never the 400,000 of the
+      // two as one request at the step's rates (1.6 in), nor all of it at the row's own (0.8 in).
+      expect(result.usage.totalCostUsd.inputUsd).toBeCloseTo(0.3 + 1.0, 9);
+      expect(result.usage.totalCostUsd.outputUsd).toBeCloseTo(0.0006 + 0.0012, 9);
+      expect(result.usage.totalCostUsd.totalUsd).toBeCloseTo(1.3018, 9);
       expect(result.usage.totalRequestsToAssistant).toBe(1);
       expect('steps' in result.usage).toBe(false);
     },

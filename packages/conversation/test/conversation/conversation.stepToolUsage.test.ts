@@ -4,8 +4,16 @@ import { Conversation } from '../../src/Conversation';
 import { ConversationSkill } from '../../src/ConversationSkill';
 import { Function } from '../../src/Function';
 import { MessageModerator } from '../../src/history/MessageModerator';
+import type { ModelDataResolver } from '../../src/ModelData';
 import type { ToolInvocationResult } from '../../src/OpenAi';
-import { calculateUsageCostUsd, type StepToolUsage, type TokenUsage, type UsageData } from '../../src/UsageData';
+import {
+  calculateUsageCostUsd,
+  type ModelApiCost,
+  type StepToolUsage,
+  type TokenUsage,
+  type UsageCostUsd,
+  type UsageData,
+} from '../../src/UsageData';
 import { fixtureModelData, modelDataFromRows } from './fixtureModelData';
 
 /**
@@ -34,7 +42,8 @@ type ConversationInternals = {
     sdkUsage: unknown,
     modelString: string,
     steps?: SdkStep[],
-    capturedInvocations?: ToolInvocationResult[]
+    capturedInvocations?: ToolInvocationResult[],
+    requestsToPrice?: Array<{ model: string; usage?: unknown }>
   ): UsageData;
 };
 
@@ -42,6 +51,38 @@ const MODEL = 'model-a';
 
 const internals = (modelData = fixtureModelData) =>
   new Conversation({ modelData, name: 'step-tool-usage' }) as unknown as ConversationInternals;
+
+/**
+ * A row with one size step, for every model id: under 200,000 input tokens a request is priced at
+ * the row's own rates, and from 200,000 on the whole request at the step's, which are twice them.
+ */
+const SIZE_STEP_ROW: ModelApiCost = {
+  inputUsdPer1M: 2.0,
+  cachedInputUsdPer1M: 0.5,
+  outputUsdPer1M: 6.0,
+  promptSizeSteps: [{ fromInputTokens: 200_000, inputUsdPer1M: 4.0, cachedInputUsdPer1M: 1.0, outputUsdPer1M: 12.0 }],
+};
+const sizeStepModelData: ModelDataResolver = { pricing: () => SIZE_STEP_ROW };
+
+const COST_PARTS: Array<keyof UsageCostUsd> = ['inputUsd', 'cachedInputUsd', 'reasoningUsd', 'outputUsd', 'totalUsd'];
+
+/**
+ * ON A ROW WITH NO SIZE STEP NO DOLLAR MOVES: what a usage says its requests cost is what its
+ * summed tokens cost as one request at the fixture's flat rates, each of the five parts, to within
+ * a billionth of a dollar a request (the requests' own prices are added, so the last digits may differ).
+ */
+const expectTheFlatPriceOfItsTokens = (handed: UsageData, said: string) => {
+  const flat = calculateUsageCostUsd(handed.model, handed.totalTokenUsage, { modelData: fixtureModelData });
+  for (const part of COST_PARTS) {
+    const apart = Math.abs(handed.totalCostUsd[part] - flat[part]);
+    expect({ said, part, apart, within: apart <= 1e-9 * handed.totalRequestsToAssistant }).toEqual({
+      said,
+      part,
+      apart,
+      within: true,
+    });
+  }
+};
 
 const encoder = encoding_for_model('gpt-4o');
 /** The package's own counter: the shared o200k encoder over the text. */
@@ -171,7 +212,7 @@ describe('StepUsage.tools — a step names its tool calls with their sizes', () 
   });
 
   test(
-    'L3: costUsd per step prices the step’s OWN usage; Σ steps reconciles to the total, also in what a streamed turn hands over when it ends normally, is stopped by its caller, or has a later request refused; 0 per step for an unpriced model',
+    'L3: costUsd per step prices the step’s OWN usage; on a row with no size step a turn’s price is the flat price of its summed tokens, part by part, in what a streamed turn hands over at its end and in every running sum, when it ends normally, is stopped by its caller, has a later request refused or breaks off; 0 per step for an unpriced model',
     async () => {
       const priced = internals().mapSdkUsage(SUMMED, MODEL, twoSteps());
       const perStep = [STEP_1, STEP_2].map(
@@ -183,15 +224,18 @@ describe('StepUsage.tools — a step names its tool calls with their sizes', () 
       const summed = priced.steps!.reduce((sum, step) => sum + step.costUsd, 0);
       expect(Math.abs(summed - priced.totalCostUsd.totalUsd)).toBeLessThanOrEqual(1e-9 * priced.steps!.length);
 
-      // Through the loop: the total a streamed turn hands its caller is the sum of the use of the
-      // steps it hands over, tokens by kind and their price, however the turn ends.
+      // Through the loop: the tokens a streamed turn hands its caller are the sum of the steps it
+      // lists, by kind; and what it says they cost, at its end and in each running sum on the
+      // way, is the flat price of those summed tokens, however the turn ends.
       for (const [end, requests] of Object.entries(TURN_THAT)) {
-        const [handedUsage] = await handedOverBy(modelThatPlays(requests));
+        const running: UsageData[] = [];
+        const [handedUsage] = await handedOverBy(modelThatPlays(requests), { running });
         const steps = handedUsage.steps ?? [];
         expect({ end, total: handedUsage.totalTokenUsage }).toEqual({ end, total: sumOf(steps.map(tokensOf)) });
-        const stepsUsd = steps.reduce((sum, step) => sum + step.costUsd, 0);
-        expect(stepsUsd).toBeGreaterThan(0);
-        expect(Math.abs(stepsUsd - handedUsage.totalCostUsd.totalUsd)).toBeLessThanOrEqual(1e-9 * steps.length);
+        expect(handedUsage.totalCostUsd.totalUsd).toBeGreaterThan(0);
+        expectTheFlatPriceOfItsTokens(handedUsage, `a turn that ${end}, at its end`);
+        expect(running.length).toBeGreaterThanOrEqual(2);
+        running.forEach((sum, at) => expectTheFlatPriceOfItsTokens(sum, `a turn that ${end}, running sum ${at + 1}`));
       }
 
       const unpriced = internals(modelDataFromRows({})).mapSdkUsage(SUMMED, MODEL, twoSteps());
@@ -201,14 +245,35 @@ describe('StepUsage.tools — a step names its tool calls with their sizes', () 
     TIMEOUT
   );
 
-  test('L4: a step without usage (the partial-usage placeholders) lists no step — and so no tools — while its calls still count', () => {
-    const usage = internals().mapSdkUsage(SUMMED, MODEL, [
-      { toolCalls: [{ toolCallId: 'call-a', toolName: 'search', input: SEARCH_INPUT }] },
-      {},
-    ]);
+  test('L4: empty places (the running sum’s placeholders) are counted and never listed — so no step and no tools — while their calls still count; the requests to price are priced, each by itself', () => {
+    // Two requests of 40,000 and 41,000 input tokens on a row whose step begins at 50,000: each is
+    // under the step, and their sum of 81,000 is over it.
+    const row: ModelApiCost = {
+      inputUsdPer1M: 2.0,
+      outputUsdPer1M: 6.0,
+      promptSizeSteps: [{ fromInputTokens: 50_000, inputUsdPer1M: 4.0, outputUsdPer1M: 12.0 }],
+    };
+    const modelData: ModelDataResolver = { pricing: () => row };
+    const usage = internals(modelData).mapSdkUsage(
+      SUMMED,
+      MODEL,
+      [{ toolCalls: [{ toolCallId: 'call-a', toolName: 'search', input: SEARCH_INPUT }] }, {}],
+      undefined,
+      [
+        { model: MODEL, usage: STEP_1 },
+        { model: MODEL, usage: STEP_2 },
+      ]
+    );
     expect(usage.totalRequestsToAssistant).toBe(2);
     expect(usage.callsPerTool).toEqual({ search: 1 });
     expect('steps' in usage).toBe(false);
+    expect(usage.totalTokenUsage).toEqual(tokenUsageOf(SUMMED));
+    // 81,000 input tokens at 2.0 and 1,200 output tokens at 6.0: two requests at the row's own
+    // rates, never one request of 81,000 at the step's.
+    expect(usage.totalCostUsd.inputUsd).toBeCloseTo(0.162, 9);
+    expect(usage.totalCostUsd.outputUsd).toBeCloseTo(0.0072, 9);
+    expect(usage.totalCostUsd.totalUsd).toBeCloseTo(0.1692, 9);
+    expect(usage.initialRequestCostUsd).toEqual(usage.totalCostUsd);
   });
 
   test('L6: ok is false for a call whose captured execution failed (its error text is what the model read); true for a call with no capture', () => {
@@ -322,7 +387,7 @@ const globTool: Function = {
   call: async ({ pattern }: { pattern: string }) => (pattern === '**/docs/**' ? LISTING : SMALL),
 };
 
-function buildConversation(functions: Function[]): Conversation {
+function buildConversation(functions: Function[], modelData: ModelDataResolver = fixtureModelData): Conversation {
   const skill: ConversationSkill = {
     getId: () => 'step-tool-usage-test-skill',
     getName: () => 'StepToolUsageTestSkill',
@@ -331,7 +396,7 @@ function buildConversation(functions: Function[]): Conversation {
     getMessageModerators: () => [] as MessageModerator[],
   };
   return new Conversation({
-    modelData: fixtureModelData,
+    modelData,
     name: 'step-tool-usage-loop',
     logLevel: 'error',
     limits: { enforceLimits: false },
@@ -567,16 +632,16 @@ function modelThatPlays(requests: ScriptedRequest[]): MockLanguageModelV3 {
  * stops the turn once a step that never finishes has begun to write (a step that breaks off is
  * left to fail by itself). Given `noteArrivesAt`, a note arrives while the caller reads that
  * text, so the turn goes on in a second round. Given `running`, every running sum the caller is
- * handed as the turn runs is added to it.
+ * handed as the turn runs is added to it. Given `modelData`, the turn is priced from it.
  */
 async function handedOverBy(
   model: MockLanguageModelV3,
-  opts: { noteArrivesAt?: string; running?: UsageData[] } = {}
+  opts: { noteArrivesAt?: string; running?: UsageData[]; modelData?: ModelDataResolver } = {}
 ): Promise<UsageData[]> {
   const stop = new AbortController();
   const notes: string[] = [];
   const handed: UsageData[] = [];
-  const turn = await buildConversation([globTool]).generateStream({
+  const turn = await buildConversation([globTool], opts.modelData).generateStream({
     messages: ['list the sources'],
     model: model as never,
     abortSignal: stop.signal,
@@ -627,9 +692,7 @@ describe('what a streamed turn hands its caller at its end', () => {
       const [handedUsage] = handed;
       const finished = [handedUse(FIRST_STEP), handedUse(SECOND_STEP)];
       expect(handedUsage.totalTokenUsage).toEqual(sumOf(finished));
-      expect(handedUsage.totalCostUsd).toEqual(
-        calculateUsageCostUsd(handedUsage.model, sumOf(finished), { modelData: fixtureModelData })
-      );
+      expectTheFlatPriceOfItsTokens(handedUsage, `a turn that ${end}`);
       expect(handedUsage.totalCostUsd.totalUsd).toBeGreaterThan(0);
       // The steps it lists are the two that finished, each with its own use.
       expect(handedUsage.steps?.map(tokensOf)).toEqual(finished);
@@ -655,9 +718,7 @@ describe('what a streamed turn hands its caller at its end', () => {
         totalTokens: 124_300,
       };
       expect(handedUsage.totalTokenUsage).toEqual(total);
-      expect(handedUsage.totalCostUsd).toEqual(
-        calculateUsageCostUsd(handedUsage.model, total, { modelData: fixtureModelData })
-      );
+      expectTheFlatPriceOfItsTokens(handedUsage, 'a turn that ends normally');
       expect(handedUsage.totalCostUsd.totalUsd).toBeCloseTo(0.281375, 12);
       expect(handedUsage.steps?.map(tokensOf)).toEqual([
         handedUse(FIRST_STEP),
@@ -695,7 +756,7 @@ describe('what a streamed turn hands its caller at its end', () => {
   );
 
   test(
-    'after each finished step the running sum is the sum of the steps finished so far, and the last one is the final sum',
+    'after each finished step the running sum is the sum of the steps finished so far, and the last one is the final sum: the same tokens and the same dollars exactly',
     async () => {
       const running: UsageData[] = [];
       const [finalSum] = await handedOverBy(modelThatPlays(TURN_THAT['ends normally']), { running });
@@ -708,7 +769,48 @@ describe('what a streamed turn hands its caller at its end', () => {
       ]);
       expect(running.map((sum) => sum.totalRequestsToAssistant)).toEqual([1, 2, 3]);
       expect(running[2].totalTokenUsage).toEqual(finalSum.totalTokenUsage);
-      expect(running[2].totalCostUsd).toEqual(finalSum.totalCostUsd);
+      // EXACTLY, and not nearly: a caller that keeps the larger of two writes must find the last
+      // running sum and the final sum the same number, each part of it.
+      for (const part of COST_PARTS) {
+        expect(running[2].totalCostUsd[part]).toBe(finalSum.totalCostUsd[part]);
+      }
+      expect(finalSum.totalCostUsd.totalUsd).toBeGreaterThan(0);
+    },
+    TIMEOUT
+  );
+
+  test(
+    'on a row with a size step, ten requests that are each under the step cost ten of the row’s own prices though their sum is over it: at the turn’s end and in every running sum',
+    async () => {
+      // Ten requests of 30,000 input tokens and 100 output tokens: nine call a tool and the tenth
+      // answers. Their sum is 300,000 input tokens, over the step at 200,000.
+      const request = statedUse({ fresh: 30_000, cacheRead: 0, cacheWrite: 0, text: 100, reasoning: 0 });
+      const requests: ScriptedRequest[] = [
+        ...Array.from(
+          { length: 9 },
+          (_, at): ScriptedRequest => ({
+            step: { type: 'tool', toolName: 'Glob', input: JSON.stringify({ pattern: `src/part-${at}/*.ts` }) },
+            use: request,
+          })
+        ),
+        answers(request),
+      ];
+      const running: UsageData[] = [];
+      const [finalSum] = await handedOverBy(modelThatPlays(requests), { running, modelData: sizeStepModelData });
+
+      expect(finalSum.totalRequestsToAssistant).toBe(10);
+      expect(finalSum.totalTokenUsage.inputTokens).toBe(300_000);
+      // One request at the row's own rates: 30,000 at 2.0 and 100 at 6.0. Ten of them, never one
+      // request of 300,000 at the step's rates (1.2 in and 0.012 out).
+      expect(finalSum.steps?.map((step) => Number(step.costUsd.toFixed(9)))).toEqual(Array(10).fill(0.0606));
+      expect(finalSum.totalCostUsd.inputUsd).toBeCloseTo(0.6, 9);
+      expect(finalSum.totalCostUsd.outputUsd).toBeCloseTo(0.006, 9);
+      expect(finalSum.totalCostUsd.totalUsd).toBeCloseTo(0.606, 9);
+      expect(running.map((sum) => Number(sum.totalCostUsd.totalUsd.toFixed(9)))).toEqual(
+        Array.from({ length: 10 }, (_, at) => Number(((at + 1) * 0.0606).toFixed(9)))
+      );
+      expect(running.every((sum) => !('steps' in sum))).toBe(true);
+      expect(running[9].totalCostUsd.totalUsd).toBe(finalSum.totalCostUsd.totalUsd);
     },
     TIMEOUT
   );

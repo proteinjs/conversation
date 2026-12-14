@@ -22,6 +22,7 @@ import { MessageHistory } from './history/MessageHistory';
 import {
   UsageData,
   UsageDataAccumulator,
+  UsageCostUsd,
   TokenUsage,
   StepUsage,
   StepToolUsage,
@@ -1036,8 +1037,9 @@ export class Conversation {
         },
         // The finished step joins the turn's record first. The running sum, where the caller asked
         // for one, is then worked out from the record and handed over: the sum and the count of
-        // requests so far, with no list of steps. The stream waits for this hook, so it ends only
-        // after the hand-over has returned.
+        // requests so far, with no list of steps, priced as the final sum is (the record's requests,
+        // each at its own price, added in the record's order). The stream waits for this hook, so it
+        // ends only after the hand-over has returned.
         onStepFinish: async (step) => {
           call?.add(step);
           if (params.onPartialUsageData) {
@@ -1047,7 +1049,7 @@ export class Conversation {
                 modelString,
                 finished.steps().map(() => ({})),
                 undefined,
-                finished.byModel()
+                finished.requests()
               )
             );
           }
@@ -1139,7 +1141,7 @@ export class Conversation {
         // record, handed over once, after every running one.
         await finished.settled();
         const allSteps = finished.steps();
-        const usage = this.mapSdkUsage(finished.sum(), modelString, allSteps, capturedInvocations, finished.byModel());
+        const usage = this.mapSdkUsage(finished.sum(), modelString, allSteps, capturedInvocations, finished.requests());
         if (params.onUsageData) {
           await params.onUsageData(usage);
         }
@@ -2132,10 +2134,12 @@ export class Conversation {
     // WHAT THE LOOP HANDS OVER AS ITS USE: the steps it finished, each kept as it finishes, summed
     // and handed over ONCE: at the loop's clean end, or before it throws. A loop that ends early
     // (its caller stops it, a later request is refused, a later step's stream breaks off) still
-    // reports the use of every step it finished; a step still in flight states no use.
+    // reports the use of every step it finished; a step still in flight states no use. The sum is
+    // handed over as one request with no list of steps, and its price is the sum of the finished
+    // requests' own prices.
     const finished = new FinishedSteps<UsageStep>();
     const handOverUse = async (): Promise<UsageData> => {
-      const usage = this.processAiSdkUsage({ usage: finished.sum() }, args.modelString);
+      const usage = this.mapSdkUsage(finished.sum(), args.modelString, undefined, undefined, finished.requests());
       if (params.onUsageData) {
         await params.onUsageData(usage);
       }
@@ -4060,13 +4064,14 @@ export class Conversation {
      */
     capturedInvocations?: ToolInvocationResult[],
     /**
-     * The same use told apart by the model each call ran on, with the model of each step in
-     * `steps` (see `FinishedSteps.byModel`). Where a model other than `modelString` ran (a step
-     * one model refused and another ran again), each model's steps are priced at that model's
-     * price. Absent, or with `modelString` alone, everything is priced at `modelString`'s price.
-     * The usage names `modelString` either way.
+     * The requests to price: every finished request with the model it ran on, in the record's
+     * order (see `FinishedSteps.requests`). Handed in, the price of the whole is the sum, in that
+     * order, of each request's own price at its own model's price, and a step listed from `steps`
+     * is priced at the model of the same place here. Absent, `sdkUsage` is one request and is
+     * priced as one, at `modelString`'s price. What is counted and what is listed follow `steps`
+     * alone, never this. The usage names `modelString` either way.
      */
-    byModel?: { sums: Array<{ model: string; usage: LanguageModelUsage }>; stepModels: string[] }
+    requestsToPrice?: Array<{ model: string; usage?: LanguageModelUsage }>
   ): UsageData {
     const tokenUsage = Conversation.tokenUsageOf(sdkUsage);
 
@@ -4074,23 +4079,10 @@ export class Conversation {
     const stepCount = steps?.length ?? 1;
     const acc = new UsageDataAccumulator({ model: modelString as TiktokenModel, modelData: this.params.modelData });
     acc.addTokenUsage(tokenUsage);
-    // EACH MODEL'S STEPS AT THAT MODEL'S PRICE: the price of the whole is the sum, model by model,
-    // of that model's use at that model's price. One model is the computation above, untouched.
-    const priceByModel = byModel?.sums.some((sum) => sum.model !== modelString)
-      ? byModel.sums
-          .map((sum) =>
-            calculateUsageCostUsd(sum.model, Conversation.tokenUsageOf(sum.usage), {
-              modelData: this.params.modelData,
-            })
-          )
-          .reduce((total, cost) => ({
-            inputUsd: total.inputUsd + cost.inputUsd,
-            cachedInputUsd: total.cachedInputUsd + cost.cachedInputUsd,
-            reasoningUsd: total.reasoningUsd + cost.reasoningUsd,
-            outputUsd: total.outputUsd + cost.outputUsd,
-            totalUsd: total.totalUsd + cost.totalUsd,
-          }))
-      : undefined;
+    // A SUM OF REQUESTS IS NEVER PRICED AS ONE REQUEST: a price may depend on the size of one
+    // request's prompt, and a request may have run on another model. The price of the whole is
+    // the sum of the requests' own prices. With no request handed in, the one above stands.
+    const priceOfRequests = requestsToPrice ? this.priceOfRequests(requestsToPrice) : undefined;
 
     // Populate tool call stats from steps
     const callsPerTool: Record<string, number> = {};
@@ -4129,10 +4121,9 @@ export class Conversation {
         ...stepTokens,
         toolCalls: step.toolCalls?.length ?? 0,
         tools: Conversation.stepToolUsage(step, capturedInvocations),
-        // The step's OWN usage, priced as the accumulator prices the sum — never the summed usage
-        // (every step would then carry the whole call's price) — at the price of the model the
-        // step ran on.
-        costUsd: calculateUsageCostUsd(byModel?.stepModels[index] ?? modelString, stepTokens, {
+        // The step's OWN usage, priced by itself — never the summed usage (every step would then
+        // carry the whole call's price) — at the price of the model the step ran on.
+        costUsd: calculateUsageCostUsd(requestsToPrice?.[index]?.model ?? modelString, stepTokens, {
           modelData: this.params.modelData,
         }).totalUsd,
       });
@@ -4140,12 +4131,37 @@ export class Conversation {
 
     return {
       ...acc.usageData,
-      ...(priceByModel ? { initialRequestCostUsd: priceByModel, totalCostUsd: priceByModel } : {}),
+      ...(priceOfRequests ? { initialRequestCostUsd: priceOfRequests, totalCostUsd: { ...priceOfRequests } } : {}),
       totalRequestsToAssistant: stepCount,
       callsPerTool,
       totalToolCalls,
       ...(stepUsages.length > 0 ? { steps: stepUsages } : {}),
     };
+  }
+
+  /**
+   * The sum, in the order given, of each request's own price at the price of the model it ran on:
+   * each of the five parts added by itself. A request that states no use adds nothing.
+   */
+  private priceOfRequests(requests: Array<{ model: string; usage?: LanguageModelUsage }>): UsageCostUsd {
+    return requests.reduce<UsageCostUsd>(
+      (total, request) => {
+        if (!request.usage) {
+          return total;
+        }
+        const own = calculateUsageCostUsd(request.model, Conversation.tokenUsageOf(request.usage), {
+          modelData: this.params.modelData,
+        });
+        return {
+          inputUsd: total.inputUsd + own.inputUsd,
+          cachedInputUsd: total.cachedInputUsd + own.cachedInputUsd,
+          reasoningUsd: total.reasoningUsd + own.reasoningUsd,
+          outputUsd: total.outputUsd + own.outputUsd,
+          totalUsd: total.totalUsd + own.totalUsd,
+        };
+      },
+      { inputUsd: 0, cachedInputUsd: 0, reasoningUsd: 0, outputUsd: 0, totalUsd: 0 }
+    );
   }
 
   /** A use as the client library states it, as the counts a `UsageData` carries (an unstated count is zero). */
