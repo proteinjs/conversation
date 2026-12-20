@@ -13,6 +13,7 @@ import { OpenAi } from '../../src/OpenAi';
 import { OpenAiResponses } from '../../src/OpenAiResponses';
 import { SkillDispatcherSkill } from '../../src/SkillDispatcherSkill';
 import { UsageDataAccumulator } from '../../src/UsageData';
+import type { FileContentPart } from '../../src/sdkContentParts';
 import { fixtureModelData } from './fixtureModelData';
 
 /**
@@ -662,4 +663,188 @@ describe('useSkill — the library’s own OpenAI clients treat the result as th
     expect(dispatched).toContain(CAPTION);
     expect(dispatched).not.toContain(PNG_BASE64);
   });
+});
+
+/**
+ * A FILE PART holds a file's own bytes beside the text to hand in its place. The library, which knows the provider
+ * of every request, puts into the request the form that provider takes: a PDF goes as the file, with its name, to
+ * the providers that take a PDF as bytes, and as its fallback text to one that does not. Whoever made the part
+ * never learns the provider.
+ *
+ * RED at the pre-fix library: the part maps to nothing, so a tool's result and a person's message reach every
+ * provider without the file and without its text.
+ */
+describe('a file part reaches each provider in the form that provider takes', () => {
+  const PDF_BASE64 = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n', 'latin1').toString(
+    'base64'
+  );
+  const PDF_NAME = 'quarterly report.pdf';
+  const LINE = 'A file the person attached.';
+  const FALLBACK = 'The words a text reader took from the same file.';
+  const pdfPart = (): FileContentPart => ({
+    type: 'file',
+    file: { file_data: PDF_BASE64, media_type: 'application/pdf', filename: PDF_NAME, fallback_text: FALLBACK },
+  });
+
+  /** A stored file read by a tool: a factory that hands the file part, as a real file-reading tool does. */
+  class StoredFileFactory extends ChatCompletionMessageParamFactory {
+    async create(): Promise<ChatCompletionMessageParam[]> {
+      return [{ role: 'user', content: [{ type: 'text', text: LINE }, pdfPart()] as never }];
+    }
+  }
+
+  const readFile = (result: () => unknown): Function => ({
+    definition: { name: 'readFile', description: 'Read a stored file.', parameters: noParameters },
+    call: async () => result(),
+  });
+
+  /** The providers of this suite, each on a model that takes files in a tool's result, and whether it takes a PDF. */
+  const FILE_PROVIDERS: Array<
+    ProviderCase & { takesPdf: boolean; isWirePdf: (b: Record<string, unknown>) => boolean }
+  > = [
+    {
+      ...PROVIDERS[0],
+      takesPdf: true,
+      isWirePdf: (b) =>
+        b.type === 'document' &&
+        (b.source as Record<string, unknown>)?.type === 'base64' &&
+        (b.source as Record<string, unknown>)?.media_type === 'application/pdf' &&
+        (b.source as Record<string, unknown>)?.data === PDF_BASE64,
+    },
+    {
+      ...PROVIDERS[1],
+      takesPdf: true,
+      isWirePdf: (b) =>
+        b.type === 'input_file' &&
+        b.filename === PDF_NAME &&
+        b.file_data === `data:application/pdf;base64,${PDF_BASE64}`,
+    },
+    {
+      ...PROVIDERS[2],
+      modelId: 'gemini-3-pro-preview',
+      adapter: (capture) => createGoogleGenerativeAI({ apiKey: 'test', fetch: capture })('gemini-3-pro-preview'),
+      takesPdf: true,
+      isWirePdf: (b) =>
+        (b.inlineData as Record<string, unknown>)?.mimeType === 'application/pdf' &&
+        (b.inlineData as Record<string, unknown>)?.data === PDF_BASE64,
+    },
+    { ...PROVIDERS[3], takesPdf: false, isWirePdf: () => false },
+  ];
+
+  /** The request that carries a person's message with the file part, as the adapter receives it. */
+  const messageRequestPrompt = async (provider: ProviderCase): Promise<PromptMessage[]> => {
+    const prompts: PromptMessage[][] = [];
+    const model = new MockLanguageModelV3({
+      provider: provider.family,
+      modelId: provider.modelId,
+      doStream: async (options: { prompt: unknown }) => {
+        prompts.push(options.prompt as PromptMessage[]);
+        return { stream: textStep('done') };
+      },
+    });
+    const conversation = new Conversation({
+      modelData: fixtureModelData,
+      name: 'file-part-in-a-message-test',
+      logLevel: 'error',
+      limits: { enforceLimits: false },
+    });
+    const result = await conversation.generateStream({
+      messages: [{ role: 'user', content: [{ type: 'text', text: LINE }, pdfPart()] as never }],
+      model: model as never,
+    });
+    for await (const part of result.fullStream) {
+      void part;
+    }
+    expect(prompts).toHaveLength(1);
+    return prompts[0];
+  };
+
+  const lastUserParts = (prompt: PromptMessage[]): PromptPart[] => {
+    const content = [...prompt].reverse().find((m) => m.role === 'user')?.content;
+    return Array.isArray(content) ? content : [];
+  };
+
+  for (const provider of FILE_PROVIDERS) {
+    it(
+      `${provider.name}: a tool's result with a PDF part is ${provider.takesPdf ? 'the file with its name' : 'the fallback text'}`,
+      async () => {
+        const prompt = await secondRequestPrompt({
+          ...provider,
+          skills: [skill('files', [readFile(() => new StoredFileFactory())])],
+          calls: [{ id: 'call-1', name: 'readFile', input: {} }],
+        });
+        const output = toolResult(prompt, 'call-1').output;
+        expect(output?.type).toBe('content');
+        const body = await wireBody(provider, prompt);
+        if (provider.takesPdf) {
+          expect(output?.value).toEqual([
+            { type: 'text', text: LINE },
+            { type: 'file-data', data: PDF_BASE64, mediaType: 'application/pdf', filename: PDF_NAME },
+          ]);
+          // The file is on the wire as the provider's own file block, once, and its fallback text is not.
+          expect(objectsIn(body).filter(provider.isWirePdf)).toHaveLength(1);
+          expect(stringsIn(body).filter((s) => s.includes(PDF_BASE64))).toHaveLength(1);
+          expect(stringsIn(body).filter((s) => s.includes(FALLBACK))).toEqual([]);
+        } else {
+          expect(output?.value).toEqual([
+            { type: 'text', text: LINE },
+            { type: 'text', text: FALLBACK },
+          ]);
+          // Nothing follows the tool's result: a file is not peeled into a message of its own.
+          expect(prompt[prompt.length - 1].role).toBe('tool');
+          expect(stringsIn(body).filter((s) => s.includes(PDF_BASE64))).toEqual([]);
+          expect(stringsIn(body).filter((s) => s.includes(FALLBACK))).not.toEqual([]);
+        }
+        // Either way the file's bytes are never counted as input text.
+        expect(textsCountedAsInput(prompt).filter((text) => text.includes(PDF_BASE64))).toEqual([]);
+      },
+      TIMEOUT
+    );
+
+    it(
+      `${provider.name}: a person's message with a PDF part is ${provider.takesPdf ? 'the file with its name' : 'the fallback text'}`,
+      async () => {
+        const prompt = await messageRequestPrompt(provider);
+        const parts = lastUserParts(prompt);
+        const body = await wireBody(provider, prompt);
+        if (provider.takesPdf) {
+          expect(parts.map((p) => p.type)).toEqual(['text', 'file']);
+          expect(parts[1]).toMatchObject({ type: 'file', mediaType: 'application/pdf', filename: PDF_NAME });
+          expect(parts[1].data).toEqual(PDF_BASE64);
+          expect(objectsIn(body).filter(provider.isWirePdf)).toHaveLength(1);
+          expect(stringsIn(body).filter((s) => s.includes(FALLBACK))).toEqual([]);
+        } else {
+          expect(parts).toEqual([
+            { type: 'text', text: LINE },
+            { type: 'text', text: FALLBACK },
+          ]);
+          expect(stringsIn(body).filter((s) => s.includes(PDF_BASE64))).toEqual([]);
+          expect(stringsIn(body).filter((s) => s.includes(FALLBACK))).not.toEqual([]);
+        }
+      },
+      TIMEOUT
+    );
+  }
+
+  // A file part with no fallback text could reach a provider that does not take the file as nothing at all, so it
+  // is not a part: a list that holds one is data, and arrives whole.
+  it(
+    'a file part with no fallback text is not a part: the list that holds it arrives whole, as data',
+    async () => {
+      const { fallback_text: _dropped, ...withoutFallback } = pdfPart().file;
+      const list = [
+        { type: 'text', text: LINE },
+        { type: 'file', file: withoutFallback },
+      ];
+      for (const provider of FILE_PROVIDERS) {
+        const prompt = await secondRequestPrompt({
+          ...provider,
+          skills: [skill('files', [readFile(() => list)])],
+          calls: [{ id: 'call-1', name: 'readFile', input: {} }],
+        });
+        expect(toolResult(prompt, 'call-1').output).toEqual({ type: 'json', value: list });
+      }
+    },
+    TIMEOUT
+  );
 });

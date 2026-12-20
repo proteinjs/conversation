@@ -784,7 +784,7 @@ export class Conversation {
     });
 
     // Build messages for the AI SDK
-    const built = this.buildAiSdkMessages(params.messages);
+    const built = this.buildAiSdkMessages(params.messages, provider);
     const messages = this.normalizeMessagesForProvider(provider, built.messages);
 
     // Build tools from skill functions + any extra tools. For providers
@@ -1909,7 +1909,7 @@ export class Conversation {
     const modelString = this.getModelString(params.model);
     const provider = routedProvider(params.model ?? this.params.defaultModel ?? DEFAULT_MODEL);
 
-    const built = this.buildAiSdkMessages(params.messages);
+    const built = this.buildAiSdkMessages(params.messages, provider);
     const messages = this.normalizeMessagesForProvider(provider, built.messages);
 
     // Schema normalization. Strict-mode rewriting (every property required) is an OpenAI
@@ -2475,8 +2475,13 @@ export class Conversation {
    * head keep this relative order, so the head's cache breakpoint lands on the last stable block
    * (`applyAnthropicPromptCaching`) and a volatile change rewrites only what follows it. Returns
    * the head's size beside the messages: the breakpoint builder counts system messages to it.
+   *
+   * `provider` is the provider the messages are handed to: it decides the form a file part takes (`SdkContentParts`).
    */
-  private buildAiSdkMessages(callMessages: ConversationMessage[]): {
+  private buildAiSdkMessages(
+    callMessages: ConversationMessage[],
+    provider: string
+  ): {
     messages: ModelMessage[];
     stableSystemBlocks: number;
   } {
@@ -2485,7 +2490,7 @@ export class Conversation {
 
     // Add history messages — the stable skill blocks to the head, the rest in order
     for (const msg of this.history.getMessages()) {
-      const built = this.toModelMessage(msg as unknown as Record<string, unknown>);
+      const built = this.toModelMessage(msg as unknown as Record<string, unknown>, provider);
       if (built) {
         (this.stableSystemBlocks.has(msg as unknown as ConversationMessage) ? head : result).push(built);
       }
@@ -2499,7 +2504,7 @@ export class Conversation {
         }
         continue;
       }
-      const built = this.toModelMessage(msg as unknown as Record<string, unknown>);
+      const built = this.toModelMessage(msg as unknown as Record<string, unknown>, provider);
       if (built) {
         result.push(built);
       }
@@ -2517,7 +2522,7 @@ export class Conversation {
    * Returns `undefined` for empty messages — callers skip those to avoid sending
    * empty content to providers that reject it.
    */
-  private toModelMessage(msg: Record<string, unknown>): ModelMessage | undefined {
+  private toModelMessage(msg: Record<string, unknown>, provider: string): ModelMessage | undefined {
     const rawRole = String(msg.role ?? 'user');
     const role = (rawRole === 'system' ? 'system' : rawRole === 'assistant' ? 'assistant' : 'user') as
       | 'system'
@@ -2533,7 +2538,7 @@ export class Conversation {
 
     // Structured content: keep image / file parts alongside text.
     if (Array.isArray(rawContent)) {
-      const parts = SdkContentParts.toUserContentParts(rawContent);
+      const parts = SdkContentParts.toUserContentParts(rawContent, provider);
       if (parts.length > 0) {
         return { role, content: parts } as ModelMessage;
       }
@@ -2746,7 +2751,7 @@ export class Conversation {
           if (!contentParts || contentParts.length === 0) {
             return result;
           }
-          const toolResultParts = SdkContentParts.toToolResultContentParts(contentParts);
+          const toolResultParts = SdkContentParts.toToolResultContentParts(contentParts, provider);
 
           // xAI-style redirect: when the provider adapter can't transport
           // image content inside a tool result (xAI collapses `type: 'content'`
@@ -2763,7 +2768,7 @@ export class Conversation {
             if (hasImages) {
               pendingImageInjections!.set(
                 executionOptions.toolCallId,
-                SdkContentParts.toUserContentParts(contentParts)
+                SdkContentParts.toUserContentParts(contentParts, provider)
               );
               const placeholderParts = [
                 ...textOnlyParts,
@@ -2796,6 +2801,9 @@ export class Conversation {
                     }
                     if (p.type === 'image-url') {
                       return { type: p.type, url: p.url };
+                    }
+                    if (p.type === 'file-data') {
+                      return { type: p.type, mediaType: p.mediaType, bytes: p.data.length };
                     }
                     return { type: p.type, textLength: p.text?.length ?? 0 };
                   }),

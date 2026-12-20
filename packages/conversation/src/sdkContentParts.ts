@@ -31,13 +31,46 @@ import { ChatCompletionMessageParamFactory } from './ChatCompletionMessageParamF
 
 /**
  * One entry in a `ToolResultOutput`'s `type: 'content'` value array. We support
- * the subset actually produced today: text, inlined image bytes (data URI), and
- * external image URL. Extend here when new inbound shapes appear.
+ * the subset actually produced today: text, inlined image bytes (data URI),
+ * external image URL, and a file's own bytes. Extend here when new inbound shapes appear.
  */
 export type SdkToolResultContentPart =
   | { type: 'text'; text: string }
   | { type: 'image-data'; data: string; mediaType: string }
-  | { type: 'image-url'; url: string };
+  | { type: 'image-url'; url: string }
+  | { type: 'file-data'; data: string; mediaType: string; filename: string };
+
+/**
+ * A FILE HANDED TO THE MODEL AS THE FILE ITSELF: its own bytes, its media type and its name, beside the text to hand
+ * in its place to a provider that does not take such a file as bytes. One part holds both forms, so whoever makes the
+ * part never needs to know which provider will read it: the mapping below is the one place that knows which provider
+ * takes which file (`FILE_TAKERS`), wherever a part can stand: in a message and in a tool's result.
+ *
+ * The shape is OpenAI's own `file` content part with two added fields (`media_type`, `fallback_text`). A file part
+ * with no fallback text is not a part: an accepted list always maps whole, on every provider.
+ *
+ * A step a provider refused can be run again on another model (`GenerateStreamParams.refusalLadder`) over the
+ * transcript as it was already built. A ladder whose rungs cross providers would hand one provider's form of this
+ * part to another: keep such a ladder inside one provider, or among providers that take the same files.
+ */
+export type FileContentPart = {
+  type: 'file';
+  file: {
+    /** The file's own bytes, base64 encoded. */
+    file_data: string;
+    /** The file's media type, as in `application/pdf`. */
+    media_type: string;
+    /** The file's name, as the provider is told it. */
+    filename: string;
+    /** What a provider that does not take this file as bytes is handed in its place. */
+    fallback_text: string;
+  };
+};
+
+/** The providers that take a file of each media type as its own bytes, in a message and in a tool's result. */
+const FILE_TAKERS: Record<string, ReadonlySet<string>> = {
+  'application/pdf': new Set(['anthropic', 'openai', 'google']),
+};
 
 type Target = 'user' | 'tool-result';
 
@@ -60,11 +93,17 @@ export class SdkContentParts {
    * Convert OpenAI-shape content parts into Vercel AI SDK user-message parts.
    * Drops parts it can't interpret. Empty input → empty output (the caller
    * decides whether to coerce back to a string for empty messages).
+   *
+   * `provider` is the provider the message is handed to (`routedProvider`): it decides whether a
+   * {@link FileContentPart} goes as the file or as its fallback text. Absent, a file goes as its fallback text.
    */
-  static toUserContentParts(parts: ReadonlyArray<ChatCompletionContentPart>): Array<TextPart | ImagePart | FilePart> {
+  static toUserContentParts(
+    parts: ReadonlyArray<ChatCompletionContentPart | FileContentPart>,
+    provider?: string
+  ): Array<TextPart | ImagePart | FilePart> {
     const out: Array<TextPart | ImagePart | FilePart> = [];
     for (const part of parts) {
-      const mapped = SdkContentParts.mapPart(part, 'user');
+      const mapped = SdkContentParts.mapPart(part, 'user', provider);
       if (mapped) {
         out.push(mapped as unknown as TextPart | ImagePart | FilePart);
       }
@@ -74,12 +113,15 @@ export class SdkContentParts {
 
   /**
    * Convert OpenAI-shape content parts into the value array for a
-   * `ToolResultOutput.type: 'content'` payload.
+   * `ToolResultOutput.type: 'content'` payload. `provider` as in {@link toUserContentParts}.
    */
-  static toToolResultContentParts(parts: ReadonlyArray<ChatCompletionContentPart>): SdkToolResultContentPart[] {
+  static toToolResultContentParts(
+    parts: ReadonlyArray<ChatCompletionContentPart | FileContentPart>,
+    provider?: string
+  ): SdkToolResultContentPart[] {
     const out: SdkToolResultContentPart[] = [];
     for (const part of parts) {
-      const mapped = SdkContentParts.mapPart(part, 'tool-result');
+      const mapped = SdkContentParts.mapPart(part, 'tool-result', provider);
       if (mapped) {
         out.push(mapped as SdkToolResultContentPart);
       }
@@ -142,7 +184,8 @@ export class SdkContentParts {
    *
    * An array is content parts only when EVERY element is a part `mapPart` can carry
    * to the model (a text part with a string `text`; an `image_url` part with a
-   * non-empty `image_url.url`) — so an accepted array always maps to as many parts as
+   * non-empty `image_url.url`; a file part with its bytes, type, name and fallback
+   * text) — so an accepted array always maps to as many parts as
    * it has elements, never to an empty result. The elements' `type` alone decides
    * nothing: a list of plain records whose `type` happens to be 'text' or 'file' is
    * data. One element that is not a valid part makes the whole array data (the strict
@@ -186,16 +229,23 @@ export class SdkContentParts {
     return true;
   }
 
-  /** A part this class can carry to the model: valid is exactly what `mapPart` maps, so the two cannot drift. */
+  /**
+   * A part this class can carry to the model: valid is exactly what `mapPart` maps, so the two cannot drift. No
+   * provider is named: a part maps on every provider or on none (a file maps to itself or to its fallback text).
+   */
   private static isMappablePart(part: unknown): boolean {
-    return SdkContentParts.mapPart(part, 'tool-result') !== undefined;
+    return SdkContentParts.mapPart(part, 'tool-result', undefined) !== undefined;
   }
 
   private static hasCreate(result: unknown): result is StructuralFactory {
     return typeof (result as { create?: unknown }).create === 'function';
   }
 
-  private static mapPart(part: unknown, target: Target): Record<string, unknown> | undefined {
+  private static mapPart(
+    part: unknown,
+    target: Target,
+    provider: string | undefined
+  ): Record<string, unknown> | undefined {
     if (typeof part !== 'object' || part == null) {
       return undefined;
     }
@@ -203,6 +253,21 @@ export class SdkContentParts {
 
     if (p.type === 'text' && typeof p.text === 'string') {
       return { type: 'text', text: p.text };
+    }
+
+    // A file as itself (`FileContentPart`): the file's bytes on a provider that takes its type, with its name; its
+    // fallback text on any other. Without all four fields it is not a part.
+    if (p.type === 'file') {
+      const file = SdkContentParts.fileOf(p.file);
+      if (!file) {
+        return undefined;
+      }
+      if (!provider || !FILE_TAKERS[file.media_type]?.has(provider)) {
+        return { type: 'text', text: file.fallback_text };
+      }
+      return target === 'user'
+        ? { type: 'file', data: file.file_data, mediaType: file.media_type, filename: file.filename }
+        : { type: 'file-data', data: file.file_data, mediaType: file.media_type, filename: file.filename };
     }
 
     // OpenAI's `image_url` part:
@@ -224,6 +289,19 @@ export class SdkContentParts {
     }
 
     return undefined;
+  }
+
+  /** A file part's own fields, when it holds all four as non-empty strings (the fallback text may be any string but none). */
+  private static fileOf(file: unknown): FileContentPart['file'] | undefined {
+    if (typeof file !== 'object' || file == null) {
+      return undefined;
+    }
+    const f = file as Record<string, unknown>;
+    const filled = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
+    if (!filled(f.file_data) || !filled(f.media_type) || !filled(f.filename) || !filled(f.fallback_text)) {
+      return undefined;
+    }
+    return { file_data: f.file_data, media_type: f.media_type, filename: f.filename, fallback_text: f.fallback_text };
   }
 
   private static parseDataUri(url: string): { mediaType: string; data: string } | undefined {
