@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [6.21.0](https://github.com/proteinjs/conversation/compare/@proteinjs/conversation@6.20.12...@proteinjs/conversation@6.21.0) (2026-12-21)
+
+
+### Features
+
+* **conversation:** a file part carries its fallback text ([e2a0db2](https://github.com/proteinjs/conversation/commit/e2a0db2810ca00af7ce5cc1f86f80d4427745c50))
+
+
+
+
+
 ## [6.20.12](https://github.com/proteinjs/conversation/compare/@proteinjs/conversation@6.20.11...@proteinjs/conversation@6.20.12) (2026-12-10)
 
 
