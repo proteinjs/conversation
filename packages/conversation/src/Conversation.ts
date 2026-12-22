@@ -1020,8 +1020,14 @@ export class Conversation {
           if (pendingImageInjections) {
             next = this.injectPendingImageUserMessages(next, pendingImageInjections).messages;
           }
+          // Whether the screenshot shortening replaced anything is its own answer (it hands back the
+          // very list it was given when it replaces nothing), handed on to the projection, which
+          // owns what a shortened request leaves out.
+          let shortened = false;
           if (this.params.toolImageRetention != null) {
-            next = Conversation.pruneStaleToolImages(next, this.params.toolImageRetention);
+            const kept = Conversation.pruneStaleToolImages(next, this.params.toolImageRetention);
+            shortened = kept !== next;
+            next = kept;
           }
           // The forced search is the turn's FIRST step's; every step after it runs on the model's
           // own tool choice (the SDK would otherwise carry the call-level forcing into each step).
@@ -1031,6 +1037,7 @@ export class Conversation {
               ...projection,
               stepNumber,
               previousRequestInputTokens: Conversation.lastStepInputTokens(steps),
+              shortened,
             }),
             ...(webSearchToolChoice && !firstStepOfTurn ? { toolChoice: 'auto' as const } : {}),
           };
@@ -3164,6 +3171,20 @@ export class Conversation {
    * `generateObjectViaToolLoop`) MUST route their `prepareStep` through this: the
    * generateObject loop ran without it for months and every review-shaped gate re-sent
    * its full context uncached (0% cache reads at ~10x the input price).
+   *
+   * A SHORTENED REQUEST TO A CLAUDE MODEL SENDS BACK NO THINKING. Both shortenings (an old tool result
+   * over the budget set aside here; an old screenshot replaced just before, its answer handed in as
+   * `shortened`) change something that was already sent, and Anthropic's newer models bind each
+   * thinking block to the conversation that produced it: a block sent back after an earlier result
+   * changed is refused, and the whole request with it ("bound to a different conversation"). All of a
+   * conversation's thinking may be left out; some of it from the middle may not. So once a shortening
+   * replaced anything in the list, every thinking part of every assistant message is left out of that
+   * request ({@link withoutThinkingParts}), before the cache marks are placed. No record is kept
+   * between requests and none is needed: the shortenings are replayed from the start before every
+   * request over a list that only grows, so what one request replaced the next replaces too, and a
+   * reply that left once without its thinking leaves without it from then on. A request that shortens
+   * nothing is sent as it is, and no other provider's request is touched. Which Claude models check is
+   * not asked: no list of models stands here, and a model that never checked gives its notes up too.
    */
   private projectOutgoingStepMessages(
     stepMessages: ModelMessage[],
@@ -3180,20 +3201,29 @@ export class Conversation {
       overflow?: ToolResultOverflow;
       /** The cached head's size in system messages (`buildAiSdkMessages`); 0 = no stable skill block. */
       stableSystemBlocks?: number;
+      /** Whether a shortening that ran before this projection (the screenshot shortening) replaced anything in the messages. */
+      shortened?: boolean;
     }
   ): ModelMessage[] {
     let next = stepMessages;
+    let shortened = args.shortened === true;
     if (this.params.toolResultTokenBudget != null) {
       const overflow = args.overflow;
-      next = Conversation.pruneToolResultsOverBudget(
+      const withinBudget = Conversation.pruneToolResultsOverBudget(
         next,
         this.params.toolResultTokenBudget,
         undefined,
         undefined,
         overflow ? (part, text) => overflow.evicted(part, text) : undefined
       );
+      // It hands back the very list it was given when it sets nothing aside.
+      shortened = shortened || withinBudget !== next;
+      next = withinBudget;
     }
     if (args.provider === 'anthropic') {
+      if (shortened) {
+        next = Conversation.withoutThinkingParts(next);
+      }
       // Runs for every step including the first, so this is the single seam
       // where outgoing Anthropic requests get cache breakpoints (after pruning —
       // marks must land on the final per-step messages).
@@ -3364,6 +3394,34 @@ export class Conversation {
       });
       return changed ? ({ ...msg, content } as ModelMessage) : msg;
     });
+  }
+
+  /**
+   * The same messages with no thinking part in any assistant message. Both kinds go: the SDK carries a
+   * model's thinking and its redacted thinking alike as `reasoning` parts. An assistant message that held
+   * nothing else is left out whole (a message with no content is refused by the API). A stateless
+   * projection like the shortenings: nothing is mutated, and a list that holds no such part comes back
+   * as it is.
+   */
+  private static withoutThinkingParts(messages: ModelMessage[]): ModelMessage[] {
+    let left = false;
+    const kept: ModelMessage[] = [];
+    for (const msg of messages) {
+      if (msg.role !== 'assistant' || !Array.isArray(msg.content)) {
+        kept.push(msg);
+        continue;
+      }
+      const content = msg.content.filter((part) => part.type !== 'reasoning');
+      if (content.length === msg.content.length) {
+        kept.push(msg);
+        continue;
+      }
+      left = true;
+      if (content.length > 0) {
+        kept.push({ ...msg, content } as ModelMessage);
+      }
+    }
+    return left ? kept : messages;
   }
 
   /**

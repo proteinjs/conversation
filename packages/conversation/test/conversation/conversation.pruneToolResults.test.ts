@@ -1,4 +1,10 @@
+import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
+import { encoding_for_model } from 'tiktoken';
 import { Conversation } from '../../src/Conversation';
+import { ConversationSkill } from '../../src/ConversationSkill';
+import { Function } from '../../src/Function';
+import { MessageModerator } from '../../src/history/MessageModerator';
+import { fixtureModelData } from './fixtureModelData';
 
 type AnyMessage = { role: string; content: unknown };
 type ConversationStatics = {
@@ -177,5 +183,240 @@ describe('Conversation.pruneToolResultsOverBudget', () => {
     // new result is encoded.
     prune(loop(...results, textToolMessage('r3', 100)), 1000, counter);
     expect(counter).toHaveBeenCalledTimes(4);
+  });
+});
+
+/**
+ * A SHORTENED REQUEST TO A CLAUDE MODEL SENDS BACK NO THINKING. Anthropic's newer models bind each thinking
+ * block to the conversation that produced it, and refuse a request that sends a block back after an earlier
+ * result changed. All of a conversation's thinking may be left out, so once a shortening replaced anything in a
+ * request, that request holds no thinking part. No network: a scripted model runs the real loop, thinks at every
+ * step, and the test reads what each request held as the provider saw it.
+ */
+describe('a request that shortened something sends a Claude model no thinking back', () => {
+  const TIMEOUT = 30_000;
+  const usage = {
+    inputTokens: { total: 500, noCache: 500, cacheRead: 0, cacheWrite: 0 },
+    outputTokens: { total: 100, text: 100, reasoning: 50 },
+  };
+  const encoder = encoding_for_model('gpt-4o');
+  /** A tool result large enough to count: a few hundred tokens by the library's own counter. */
+  const BIG = Array.from({ length: 100 }, (_, i) => `row ${i}: alpha beta gamma delta`).join('\n');
+  const BIG_TOKENS = encoder.encode_ordinary(BIG).length;
+  /** Two such results fit, the third crosses, and the floor (three quarters) then sets the oldest two aside. */
+  const BUDGET = Math.floor(BIG_TOKENS * 2.5);
+  const PIXEL =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+
+  /** One step of the scripted model: its thinking (signed, or the redacted kind), then tool calls or the answer. */
+  type Step = { thinking: 'signed' | 'redacted'; calls?: string[]; text?: string };
+  const stepStream = (step: Step, index: number) => {
+    const id = `think-${index}`;
+    const providerMetadata =
+      step.thinking === 'signed'
+        ? { anthropic: { signature: `signature-${index}` } }
+        : { anthropic: { redactedData: `redacted-${index}` } };
+    return convertArrayToReadableStream([
+      { type: 'stream-start' as const, warnings: [] },
+      { type: 'reasoning-start' as const, id, providerMetadata },
+      ...(step.thinking === 'signed' ? [{ type: 'reasoning-delta' as const, id, delta: 'Working it out.' }] : []),
+      { type: 'reasoning-end' as const, id, providerMetadata },
+      ...(step.calls ?? []).map((toolName, call) => ({
+        type: 'tool-call' as const,
+        toolCallId: `call-${index}-${call}`,
+        toolName,
+        input: '{}',
+      })),
+      ...(step.text !== undefined
+        ? [
+            { type: 'text-start' as const, id: 'answer' },
+            { type: 'text-delta' as const, id: 'answer', delta: step.text },
+            { type: 'text-end' as const, id: 'answer' },
+          ]
+        : []),
+      {
+        type: 'finish' as const,
+        finishReason: step.calls?.length
+          ? { unified: 'tool-calls' as const, raw: 'tool_use' }
+          : { unified: 'stop' as const, raw: 'end_turn' },
+        usage,
+      },
+    ]);
+  };
+
+  /** The reply: a scripted model of `provider` plays the steps; every request's prompt is kept as the provider saw it. */
+  const reply = async (
+    provider: string,
+    modelId: string,
+    steps: Step[],
+    limits: { toolResultTokenBudget?: number; toolImageRetention?: number }
+  ): Promise<unknown[][]> => {
+    const prompts: unknown[][] = [];
+    const model = new MockLanguageModelV3({
+      provider,
+      modelId,
+      doStream: async ({ prompt }) => {
+        prompts.push(prompt as unknown[]);
+        return { stream: stepStream(steps[prompts.length - 1], prompts.length) };
+      },
+    });
+    const tool = (name: string, call: () => unknown): Function => ({
+      definition: { name, description: `${name}.`, parameters: { type: 'object', properties: {} } },
+      call: async () => call(),
+    });
+    const skill: ConversationSkill = {
+      getId: () => 'shortened-requests-test-skill',
+      getName: () => 'ShortenedRequestsTestSkill',
+      getSystemMessages: () => [],
+      getFunctions: () => [
+        tool('read', () => BIG),
+        tool('note', () => 'ok'),
+        tool('look', () => [{ type: 'image_url', image_url: { url: PIXEL } }]),
+      ],
+      getMessageModerators: () => [] as MessageModerator[],
+    };
+    const conversation = new Conversation({
+      modelData: fixtureModelData,
+      name: 'shortened-requests-test',
+      logLevel: 'error',
+      limits: { enforceLimits: false },
+      skills: [skill],
+      ...limits,
+    });
+    const result = await conversation.generateResponse({ messages: ['go'], model: model as never });
+    expect(result.text).toBe('done');
+    expect(prompts).toHaveLength(steps.length);
+    return prompts;
+  };
+
+  type PromptMessage = { role: string; content: unknown };
+  type ResultPart = { type: string; output?: { type: string; value: unknown } };
+  /** How many thinking parts a request held, over every assistant message of it. */
+  const thinkingParts = (prompt: unknown[]): number =>
+    (prompt as PromptMessage[])
+      .filter((message) => message.role === 'assistant' && Array.isArray(message.content))
+      .flatMap((message) => message.content as Array<{ type: string }>)
+      .filter((part) => part.type === 'reasoning').length;
+  /** Each tool result of a request, in order: whole, or replaced by a shortening. */
+  const results = (prompt: unknown[]): Array<'whole' | 'replaced'> =>
+    (prompt as PromptMessage[])
+      .filter((message) => message.role === 'tool' && Array.isArray(message.content))
+      .flatMap((message) => message.content as ResultPart[])
+      .filter((part) => part.type === 'tool-result')
+      .map((part) =>
+        part.output?.type === 'text' && /pruned to fit|stale screenshot removed/.test(String(part.output.value))
+          ? 'replaced'
+          : 'whole'
+      );
+  /** What each request of a reply held: its thinking parts and its tool results. */
+  const held = (prompts: unknown[][]) =>
+    prompts.map((prompt) => ({ thinking: thinkingParts(prompt), results: results(prompt) }));
+
+  /** Four reads one after another (the third crosses the budget), then the answer; the third step's thinking is the redacted kind. */
+  const ONE_A_STEP: Step[] = [
+    { thinking: 'signed', calls: ['read'] },
+    { thinking: 'signed', calls: ['read'] },
+    { thinking: 'redacted', calls: ['read'] },
+    { thinking: 'signed', calls: ['note'] },
+    { thinking: 'signed', text: 'done' },
+  ];
+
+  test(
+    'once a tool result has been set aside in a reply, that request holds no thinking part and neither does the one after it; until then every thinking part goes back',
+    async () => {
+      const requests = held(
+        await reply('anthropic.messages', 'claude-sonnet-5-6', ONE_A_STEP, { toolResultTokenBudget: BUDGET })
+      );
+      expect(requests).toEqual([
+        { thinking: 0, results: [] },
+        { thinking: 1, results: ['whole'] },
+        { thinking: 2, results: ['whole', 'whole'] },
+        // The third result crossed the budget: the oldest two are set aside, and no thinking goes back, of either kind.
+        { thinking: 0, results: ['replaced', 'replaced', 'whole'] },
+        // The replay sets the same two aside, so the thinking made since stays out as well.
+        { thinking: 0, results: ['replaced', 'replaced', 'whole', 'whole'] },
+      ]);
+    },
+    TIMEOUT
+  );
+
+  test(
+    'three results that arrive in one step are set aside one request late, and the answer made while they were whole sends no thinking back either',
+    async () => {
+      const requests = held(
+        await reply(
+          'anthropic.messages',
+          'claude-opus-5-6',
+          [
+            { thinking: 'signed', calls: ['read', 'read', 'read'] },
+            { thinking: 'signed', calls: ['note'] },
+            { thinking: 'signed', text: 'done' },
+          ],
+          { toolResultTokenBudget: BUDGET }
+        )
+      );
+      expect(requests).toEqual([
+        { thinking: 0, results: [] },
+        // The three arrived together: none can be set aside before the model has read it, so nothing changed yet.
+        { thinking: 1, results: ['whole', 'whole', 'whole'] },
+        { thinking: 0, results: ['replaced', 'replaced', 'whole', 'whole'] },
+      ]);
+    },
+    TIMEOUT
+  );
+
+  test(
+    'a replaced screenshot leaves the thinking out the same way',
+    async () => {
+      const looks: Step[] = Array.from({ length: 5 }, () => ({ thinking: 'signed' as const, calls: ['look'] }));
+      const requests = held(
+        await reply('anthropic.messages', 'claude-sonnet-5-6', [...looks, { thinking: 'signed', text: 'done' }], {
+          toolImageRetention: 1,
+        })
+      );
+      expect(requests.map((request) => request.thinking)).toEqual([0, 1, 2, 3, 4, 0]);
+      expect(requests[4].results).toEqual(['whole', 'whole', 'whole', 'whole']);
+      expect(requests[5].results).toEqual(['replaced', 'replaced', 'replaced', 'replaced', 'whole']);
+    },
+    TIMEOUT
+  );
+
+  test(
+    'a request to another provider keeps its thinking parts through the same shortening',
+    async () => {
+      const requests = held(await reply('openai.responses', 'gpt-5.5', ONE_A_STEP, { toolResultTokenBudget: BUDGET }));
+      expect(requests.map((request) => request.thinking)).toEqual([0, 1, 2, 3, 4]);
+      expect(requests[3].results).toEqual(['replaced', 'replaced', 'whole']);
+    },
+    TIMEOUT
+  );
+
+  test('an assistant message that held nothing but thinking is not sent as an empty message', () => {
+    type Projection = {
+      projectOutgoingStepMessages(
+        messages: AnyMessage[],
+        args: { provider: string; tools: object; modelString: string; shortened?: boolean }
+      ): AnyMessage[];
+    };
+    const conversation = new Conversation({
+      modelData: fixtureModelData,
+      name: 'shortened-requests-empty-message-test',
+      logLevel: 'error',
+      limits: { enforceLimits: false },
+    }) as unknown as Projection;
+    const thought = { type: 'reasoning', text: '', providerOptions: { anthropic: { signature: 'signature' } } };
+    const messages: AnyMessage[] = [
+      { role: 'user', content: 'go' },
+      { role: 'assistant', content: [thought] },
+      { role: 'user', content: 'and then?' },
+      { role: 'assistant', content: [thought, { type: 'text', text: 'This.' }] },
+    ];
+    const args = { provider: 'anthropic', tools: {}, modelString: 'claude-sonnet-5-6' };
+    const sent = conversation.projectOutgoingStepMessages(messages, { ...args, shortened: true });
+    expect(sent.map((message) => message.role)).toEqual(['user', 'user', 'assistant']);
+    expect(sent[2].content).toEqual([{ type: 'text', text: 'This.' }]);
+    // Nothing shortened: every message goes as it is.
+    const whole = conversation.projectOutgoingStepMessages(messages, args);
+    expect(whole.map((message) => message.content)).toEqual(messages.map((message) => message.content));
   });
 });
