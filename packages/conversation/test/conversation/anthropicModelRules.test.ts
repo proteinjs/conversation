@@ -2,10 +2,10 @@ import { AnthropicModelRules } from '../../src/AnthropicModelRules';
 
 /**
  * THE PER-MODEL RULES FOR ANTHROPIC, read from the vendor's versioning grammar — never a list of
- * ids. The off switch per family is the vendor's word (the model documentation and
- * `@ai-sdk/anthropic`'s own model catalog, read 2026-11-04): `disabled` where the model takes it,
- * `between_tools` on Sonnet from 5.5 on, and none at all on Fable, Mythos and Opus from 5.5 on —
- * thinking is always on there, and the least those models take is effort 'low'.
+ * ids: the tier and the generation of an id, and the FORM thinking takes at 'auto' and the levels
+ * (adaptive, or a budget on Haiku through the fourth generation). Whether a model takes thinking
+ * OFF is no rule of this class: the request builder always writes the API's one setting for it and
+ * the model's own answer decides (the request-body suite holds what leaves and what is reported).
  */
 describe('AnthropicModelRules', () => {
   test.each([
@@ -41,27 +41,7 @@ describe('AnthropicModelRules', () => {
     expect(AnthropicModelRules.generation(id)).toBe(expected);
   });
 
-  test.each([
-    ['claude-sonnet-5', { type: 'disabled' }],
-    ['claude-opus-5', { type: 'disabled' }],
-    ['claude-haiku-5-5', { type: 'disabled' }],
-    ['claude-haiku-4-5', { type: 'disabled' }],
-    ['claude-opus-4-8', { type: 'disabled' }],
-    ['claude-sonnet-4-6', { type: 'disabled' }],
-    ['claude-3-5-haiku-20241022', { type: 'disabled' }],
-    ['claude-sonnet-5-5', { type: 'between_tools' }],
-    ['claude-sonnet-6', { type: 'between_tools' }],
-    ['claude-opus-5-5', undefined],
-    ['claude-opus-6', undefined],
-    ['claude-fable-5-1', undefined],
-    ['claude-fable-5', undefined],
-    ['claude-mythos-5-1', undefined],
-    ['anthropic:claude-opus-5-5', undefined],
-  ] as Array<[string, { type: string } | undefined]>)('thinkingOff(%s) → %s', (id, expected) => {
-    expect(AnthropicModelRules.thinkingOff(id)).toEqual(expected);
-  });
-
-  // THE FAMILY DECIDES 'auto' AND THE LEVELS TOO (one owner; the builder reads it for every branch): adaptive
+  // THE FAMILY DECIDES 'auto' AND THE LEVELS (one owner; the builder reads it for every branch): adaptive
   // thinking with the reasoning text shown, the level as `effort`, on every family — except Haiku through the
   // fourth generation, which takes budget thinking only (no adaptive: 'auto' a 10k budget, a level its budget).
   // Haiku from the fifth generation on is adaptive like the rest (5.5 refuses a budget — the vendor's table).
@@ -99,22 +79,4 @@ describe('AnthropicModelRules', () => {
       expect(AnthropicModelRules.thinkingOn(id, effort)).toEqual(expected);
     }
   );
-
-  // THE LEAST A CALLER MAY NAME — the fact a consumer's catalog reads from this one owner (its least-thinking level
-  // and utterance effort for an Anthropic row): 'none' where the family has an off switch, 'low' where thinking is
-  // always on.
-  test.each([
-    ['claude-sonnet-5', 'none'],
-    ['claude-sonnet-5-5', 'none'],
-    ['claude-haiku-5-5', 'none'],
-    ['claude-haiku-4-5', 'none'],
-    ['claude-opus-4-8', 'none'],
-    ['claude-opus-5', 'none'],
-    ['claude-opus-5-5', 'low'],
-    ['claude-fable-5-1', 'low'],
-    ['claude-mythos-5-1', 'low'],
-    ['anthropic:claude-opus-5-5', 'low'],
-  ] as Array<[string, 'none' | 'low']>)('leastEffort(%s) → %s', (id, expected) => {
-    expect(AnthropicModelRules.leastEffort(id)).toBe(expected);
-  });
 });

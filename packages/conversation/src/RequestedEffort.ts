@@ -79,6 +79,11 @@ export type EffortRefusal =
  * word in the body the provider package itself reports it sent, at the one place each provider's
  * body holds it — the proof a caller reads, since the word asked is not always the word that left
  * (a refusal omitted it, a package dropped it, an id the library says does not reason sends none).
+ * THINKING OFF IS REPORTED THE SAME WAY, as the word `none`, only for a body that really held the
+ * provider's off setting: where that setting is the level word itself (OpenAI, xAI) the word is
+ * read as any level, and where it is a field of its own (Anthropic's `thinking.type: 'disabled'`)
+ * that field is read. A provider package that swapped the setting for another on its way out leaves
+ * a body without it, and the report then answers no `none`.
  */
 export class RequestedEffort {
   /** Where each provider carries the effort in `providerOptions` (the field this library writes). */
@@ -100,6 +105,16 @@ export class RequestedEffort {
     xai: ['reasoning', 'effort'],
     anthropic: ['output_config', 'effort'],
     google: ['generationConfig', 'thinkingConfig', 'thinkingLevel'],
+  };
+
+  /**
+   * Where a provider's REQUEST BODY says THINKING OFF in a field of its own, apart from the level word, and the
+   * value that says it: Anthropic's `thinking.type: 'disabled'`. OpenAI's and xAI's off is the level word `none`
+   * itself ({@link BODY_FIELDS}); Google's body has no off setting this library writes. Pinned by the request-body
+   * suite on the body the installed package sends.
+   */
+  private static readonly BODY_OFF_FIELDS: Readonly<Record<string, { path: readonly string[]; value: string }>> = {
+    anthropic: { path: ['thinking', 'type'], value: 'disabled' },
   };
 
   /**
@@ -135,15 +150,22 @@ export class RequestedEffort {
    * The level word a request's body carried, read from the provider package's own report of the body it sent
    * (`request.body` on a generate call's result and on the stream's `start-step` part) at the one place that
    * provider's body holds it; undefined when it carried none — `auto`, a level omitted after a refusal, an id the
-   * library says does not reason, a budget sent for a level. Only the word is read: the body is never kept or logged.
+   * library says does not reason, a budget sent for a level. THINKING OFF IS THE WORD `none`: the level word itself
+   * where that is the provider's off setting, and, where the provider says off in a field of its own
+   * ({@link BODY_OFF_FIELDS}), that field with no level word beside it — so a body whose off setting was swapped for
+   * another on the way out answers no `none`. Only the word is read: the body is never kept or logged.
    */
   static carried(provider: string, body: unknown): string | undefined {
     const path = RequestedEffort.BODY_FIELDS[provider];
     if (!path) {
       return undefined;
     }
-    const value = path.reduce<unknown>((node, key) => (node as Record<string, unknown> | undefined)?.[key], body);
-    return typeof value === 'string' ? value : undefined;
+    const level = RequestedEffort.at(body, path);
+    if (typeof level === 'string') {
+      return level;
+    }
+    const off = RequestedEffort.BODY_OFF_FIELDS[provider];
+    return off && RequestedEffort.at(body, off.path) === off.value ? 'none' : undefined;
   }
 
   /**
@@ -373,6 +395,11 @@ export class RequestedEffort {
       return message;
     }
     return `${message} — ${String((cause as { message?: unknown })?.message ?? cause)}`;
+  }
+
+  /** The value at a path of keys in a request body; undefined where any key along it is missing. */
+  private static at(body: unknown, path: readonly string[]): unknown {
+    return path.reduce<unknown>((node, key) => (node as Record<string, unknown> | undefined)?.[key], body);
   }
 
   /** OpenAI names the refused parameter in the error body (`error.param`); the SDK keeps the body on `data`. */

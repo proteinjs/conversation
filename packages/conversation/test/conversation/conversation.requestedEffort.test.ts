@@ -388,14 +388,14 @@ class ProviderWire {
 /**
  * One call through the library on one road over the provider's real package: the level word the library REPORTS
  * for the request (the step's `carriedEffort` on a stream call, the result's on a generate call) beside the word in
- * the body that reached fetch.
+ * the body that reached fetch, and the bodies themselves.
  */
 const reportedAndFetched = async (
   provider: WireProvider,
   modelId: string,
   effort: string,
   road: WireRoad
-): Promise<{ reported: unknown[]; fetched: unknown[] }> => {
+): Promise<{ reported: unknown[]; fetched: unknown[]; bodies: WireBody[] }> => {
   const wire = new ProviderWire(provider, road);
   const conversation = newConversation(`carried-${provider}-${modelId}-${effort}-${road}`);
   const model = wire.model(modelId) as never;
@@ -412,6 +412,7 @@ const reportedAndFetched = async (
     return {
       reported: [result.carriedEffort],
       fetched: wire.bodies.map((body) => levelAtFetch(provider, body)),
+      bodies: wire.bodies,
     };
   }
   const result = await conversation.generateStream({ messages: ['Say ok.'], model, reasoningEffort });
@@ -420,6 +421,7 @@ const reportedAndFetched = async (
   return {
     reported: parts.filter((part) => part.type === 'step-start').map((part) => part.carriedEffort),
     fetched: wire.bodies.map((body) => levelAtFetch(provider, body)),
+    bodies: wire.bodies,
   };
 };
 
@@ -823,6 +825,55 @@ describe('each request reports the level word its body carried — read from the
     expect(cells).toBe(102);
     expect(misses).toEqual([]);
   }, 120_000);
+
+  // THINKING OFF IS REPORTED AS THE WORD `none`, AND ONLY FOR A BODY THAT HELD THE PROVIDER'S OFF SETTING. A Claude
+  // request says off in a field of its own (`thinking.type: 'disabled'`), not in the level word, so a check that asked
+  // for no thinking could not tell a request that left with the setting from one whose setting was swapped for
+  // another on the way out (the installed package does that for some models, with a warning). RED before: the
+  // report answered nothing for any Claude body with no level word.
+  test(
+    'a Claude request asked for no thinking: the body at fetch holds the off setting and the reported word is none, on both roads; a body that left with another thinking setting, or with none, answers no none',
+    async () => {
+      const offAtFetch = (body: WireBody | undefined): boolean =>
+        body?.thinking?.type === 'disabled' && body?.output_config?.effort === undefined;
+      await quietly(async () => {
+        for (const road of ['generate', 'stream'] as const) {
+          // A model whose `disabled` the installed package sends as it is.
+          const off = await reportedAndFetched('anthropic', 'claude-sonnet-5', 'none', road);
+          expect(off.bodies.map(offAtFetch)).toEqual([true]);
+          expect(off.reported).toEqual(['none']);
+          // Adaptive thinking asked: a thinking setting that is not the off one, and no level word.
+          const adaptive = await reportedAndFetched('anthropic', 'claude-sonnet-5', 'auto', road);
+          expect(adaptive.bodies.map((body) => body.thinking?.type)).toEqual(['adaptive']);
+          expect(adaptive.reported).toEqual([undefined]);
+          // Whatever the installed package does with the setting for a model, the report follows the body that
+          // left, never the word that was asked.
+          for (const modelId of ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-1']) {
+            const left = await reportedAndFetched('anthropic', modelId, 'none', road);
+            expect(left.bodies).toHaveLength(1);
+            expect(left.reported).toEqual(left.bodies.map((body) => (offAtFetch(body) ? 'none' : undefined)));
+          }
+        }
+      });
+      // The same rule on bodies as a provider package reports them, each with what the report answers.
+      const reports: Array<[WireBody, string | undefined]> = [
+        [{ thinking: { type: 'disabled' } }, 'none'],
+        [{ thinking: { type: 'adaptive', display: 'summarized' } }, undefined],
+        [{ thinking: { type: 'between_tools' } }, undefined],
+        [{}, undefined],
+        // A level word beside the setting is the word that is reported.
+        [{ thinking: { type: 'adaptive' }, output_config: { effort: 'low' } }, 'low'],
+        [{ thinking: { type: 'disabled' }, output_config: { effort: 'high' } }, 'high'],
+      ];
+      expect(reports.map(([body]) => RequestedEffort.carried('anthropic', body))).toEqual(
+        reports.map(([, reported]) => reported)
+      );
+      // Another provider's body is read at its own place only: this field means nothing there.
+      expect(RequestedEffort.carried('openai', { thinking: { type: 'disabled' } })).toBeUndefined();
+      expect(RequestedEffort.carried('openai', { reasoning: { effort: 'none' } })).toBe('none');
+    },
+    TIMEOUT
+  );
 
   test(
     'an id the library says does not reason (o5): the body carries no level and the reported word is absent, on both roads',

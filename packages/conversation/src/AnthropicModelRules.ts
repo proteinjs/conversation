@@ -1,6 +1,3 @@
-/** The thinking configuration a Claude model takes for OFF (`providerOptions.anthropic.thinking`). */
-export type AnthropicThinkingOff = { type: 'disabled' } | { type: 'between_tools' };
-
 /** The thinking configuration a Claude model takes for effort 'auto' and the listed levels. */
 export type AnthropicThinkingOn =
   | { type: 'adaptive'; display: 'summarized' }
@@ -8,9 +5,6 @@ export type AnthropicThinkingOn =
 
 /** The effort levels Anthropic lists (`providerOptions.anthropic.effort`). */
 export type AnthropicEffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-
-/** The least effort a caller may name for a Claude model — {@link AnthropicModelRules.leastEffort}. */
-export type AnthropicLeastEffort = 'none' | 'low';
 
 /** The tier word of a Claude model id. */
 export type AnthropicTier = 'opus' | 'sonnet' | 'haiku' | 'fable' | 'mythos';
@@ -21,33 +15,24 @@ export type AnthropicTier = 'opus' | 'sonnet' | 'haiku' | 'fable' | 'mythos';
  * `claude-haiku-4-5-20251001` → haiku 4.5, `claude-3-5-haiku-20241022` → haiku 3.5) — never a list
  * of ids, so a rule does not trail the next release (the premise of `OpenAiModelRules`).
  *
- * THE OFF SWITCH. A request with no `thinking` block is NOT a request without thinking from the
- * fifth generation on: Sonnet 5, Opus 5, Haiku 5.5, Sonnet 5.5, Opus 5.5 and Fable run ADAPTIVE
- * thinking by default — the model decides, and does think (a consumer measured Sonnet 5 reasoning
- * on 19 of 50 short questions sent with no thinking block, 80–427 reasoning tokens a row,
- * 2026-11-04). Only the fourth generation and earlier (Opus 4.8/4.7/4.6, Sonnet 4.x, Haiku 4.5)
- * read a missing block as off. So effort 'none' is the EXPLICIT off, in the vendor's word for the
- * family (the vendor's model documentation and `@ai-sdk/anthropic`'s own model catalog, read
- * 2026-11-04):
- * - `{ type: 'disabled' }` — Sonnet through 5, Opus through 5 (accepted at effort high or below),
- *   Haiku in every generation (5.5: at effort high or below), and the fourth generation and earlier;
- * - `{ type: 'between_tools' }` — Sonnet from 5.5 on: `disabled` is refused there (HTTP 400) and
- *   `between_tools` is its lowest thinking setting (no upfront thinking; accepted at effort high
- *   or below, no other field beside it);
- * - no off switch at all — Fable and Mythos in every generation, and Opus from 5.5 on: thinking is
- *   always on, and `disabled` and `between_tools` alike are refused (HTTP 400). 'none' is not a
- *   level those models offer; the least they take is effort 'low', and the caller names it —
- *   exactly as on Gemini, which has no off switch either.
+ * THINKING OFF IS NOT A RULE OF THIS CLASS. A request with no `thinking` block is NOT a request
+ * without thinking from the fifth generation on: those models run ADAPTIVE thinking by default — the
+ * model decides, and does think (a consumer measured Sonnet 5 reasoning on 19 of 50 short questions
+ * sent with no thinking block, 80–427 reasoning tokens a row, 2026-11-04). So effort 'none' is
+ * always said, as the API's one plain setting for it, `{ type: 'disabled' }`, on every Claude model
+ * (the request builder writes it). WHICH MODELS TAKE THAT SETTING IS THE MODEL'S OWN ANSWER, never
+ * a rule here: a model that has no such setting refuses the request in the provider's words, and a
+ * caller that keeps a list of what each model accepts asks the model once and reads the answer
+ * (`RequestedEffort.carried` reports 'none' only for a body that really held the setting). A rule
+ * by family and generation stood here before (`disabled` here, a second setting there, no off at
+ * all elsewhere) and was wrong for the next version the vendor released; it is gone, and with it
+ * the second setting, `between_tools`, which one model alone accepts.
  *
- * THE FAMILY DECIDES 'auto' AND THE LEVELS TOO ({@link thinkingOn}): adaptive thinking with the
+ * THE FAMILY DECIDES 'auto' AND THE LEVELS ({@link thinkingOn}): adaptive thinking with the
  * reasoning text shown and the level as `effort` on every family, except Haiku through the fourth
  * generation, which takes budget thinking only ({@link budgetThinkingOnly}). Haiku from the fifth
- * generation on is adaptive like the rest — Haiku 5.5 refuses a budget.
- *
- * THE CONSUMERS READ THIS CLASS (exported from the package index): a catalog's least-thinking level
- * and the utterance effort it hands the conversation for an Anthropic row are {@link leastEffort},
- * the off switch it expects is {@link thinkingOff} — one owner, never a premise of the consumer's,
- * so a new family changes the answer here once.
+ * generation on is adaptive like the rest — Haiku 5.5 refuses a budget. This is the FORM of a
+ * request, which no caller's list can hold.
  *
  * BROWSER-SAFE BY CONTRACT: this file imports nothing — no node module, no adapter — and a consumer
  * that rides in a browser bundle imports it by its dist path,
@@ -69,36 +54,6 @@ export class AnthropicModelRules {
     medium: 10000,
     high: 50000,
   };
-
-  /**
-   * The explicit OFF this model takes for effort 'none' — `disabled`, or `between_tools` on Sonnet
-   * from 5.5 on — or undefined when the model has no off switch at all (Fable, Mythos, Opus from
-   * 5.5 on): then 'none' is not a level it offers, and its least is effort 'low'.
-   */
-  static thinkingOff(modelId: string): AnthropicThinkingOff | undefined {
-    const tier = AnthropicModelRules.tier(modelId);
-    const generation = AnthropicModelRules.generation(modelId) ?? 0;
-    if (tier === 'fable' || tier === 'mythos') {
-      return undefined;
-    }
-    if (tier === 'opus' && generation >= 5.5) {
-      return undefined;
-    }
-    if (tier === 'sonnet' && generation >= 5.5) {
-      return { type: 'between_tools' };
-    }
-    return { type: 'disabled' };
-  }
-
-  /**
-   * THE LEAST A CALLER MAY NAME for this model: 'none' where the family has an off switch
-   * ({@link thinkingOff}), 'low' where thinking is always on (Fable, Mythos, Opus from 5.5 on). The
-   * consumers' answer for an Anthropic row (a catalog's least-thinking level, the utterance effort)
-   * is read from here.
-   */
-  static leastEffort(modelId: string): AnthropicLeastEffort {
-    return AnthropicModelRules.thinkingOff(modelId) ? 'none' : 'low';
-  }
 
   /**
    * The thinking this model runs at effort 'auto' or a listed level: ADAPTIVE thinking with the

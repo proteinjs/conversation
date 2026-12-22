@@ -26,7 +26,7 @@ import { PromptCacheScriptedTransport, type WireBody } from './PromptCacheScript
 
 type AnthropicProviderOptions = {
   thinking?: {
-    type: 'adaptive' | 'enabled' | 'disabled' | 'between_tools';
+    type: 'adaptive' | 'enabled' | 'disabled';
     display?: 'summarized' | 'omitted';
     budgetTokens?: number;
   };
@@ -88,34 +88,27 @@ describe('Conversation.buildProviderOptions (anthropic)', () => {
       }
     );
 
-    // 'none' is the EXPLICIT off, in the vendor's word for the family (AnthropicModelRules.thinkingOff).
-    // RED at 6.20.6: nothing was set for 'none' — on the fifth generation a request with no thinking
-    // block runs ADAPTIVE thinking (Sonnet 5 reasoned on 19 of 50 short questions sent that way,
-    // 80–427 reasoning tokens a row, 2026-11-04), so the branch sent the opposite of off.
-    test.each([['claude-sonnet-5'], ['claude-opus-5'], ['claude-opus-4-8'], ['claude-sonnet-4-6']])(
-      'effort "none" sends thinking: { type: disabled } and no effort on %s',
-      (model) => {
-        const anthropic = buildAnthropic('none', model);
-        expect(anthropic.thinking).toEqual({ type: 'disabled' });
-        expect(anthropic.effort).toBeUndefined();
-      }
-    );
-
-    test('effort "none" on Sonnet 5.5 is between_tools — the family\'s lowest thinking setting (disabled is refused)', () => {
-      const anthropic = buildAnthropic('none', 'claude-sonnet-5-5');
-      expect(anthropic.thinking).toEqual({ type: 'between_tools' });
+    // 'none' is the EXPLICIT off, in the API's one plain setting for it, on EVERY Claude model: no rule by
+    // family or generation is asked and nothing is refused by name (a rule that named a second setting for one
+    // family and refused others by name stood here, and was wrong for the next version the vendor released).
+    // Whether a model takes the setting is its own answer; what leaves and what is reported is the request-body
+    // suite's. RED at 6.20.6: nothing was set for 'none' — on the fifth generation a request with no thinking
+    // block runs ADAPTIVE thinking (Sonnet 5 reasoned on 19 of 50 short questions sent that way, 80–427
+    // reasoning tokens a row, 2026-11-04), so the branch sent the opposite of off.
+    test.each([
+      ['claude-sonnet-5'],
+      ['claude-opus-5'],
+      ['claude-opus-4-8'],
+      ['claude-sonnet-4-6'],
+      ['claude-sonnet-5-5'],
+      ['claude-opus-5-5'],
+      ['claude-fable-5-1'],
+      ['claude-mythos-5-1'],
+    ])('effort "none" sends thinking: { type: disabled } and no effort on %s', (model) => {
+      const anthropic = buildAnthropic('none', model);
+      expect(anthropic.thinking).toEqual({ type: 'disabled' });
       expect(anthropic.effort).toBeUndefined();
     });
-
-    // Thinking is always on there — no off switch (disabled and between_tools alike are refused, HTTP
-    // 400): 'none' is not a level those models offer, refused by name as on Gemini; the least is 'low'.
-    test.each([['claude-opus-5-5'], ['claude-fable-5-1'], ['claude-mythos-5-1']])(
-      'refuses "none" by name on %s — thinking is always on there, no off switch',
-      (model) => {
-        expect(() => buildAnthropic('none', model)).toThrow(/no off switch/);
-        expect(() => buildAnthropic('none', model)).toThrow(model);
-      }
-    );
   });
 
   // Haiku through the fourth generation takes budget thinking only — no adaptive (AnthropicModelRules.budgetThinkingOnly).
@@ -169,12 +162,13 @@ describe('Conversation.buildProviderOptions (anthropic)', () => {
 /**
  * THE ADAPTER AT THE FLOOR, ON THE WIRE. The built options are only the request when the installed
  * `@ai-sdk/anthropic` carries them unchanged: its options schema refuses a literal it does not know
- * before any request (`between_tools` arrived in 3.0.125 — the old lock, 3.0.107, threw
- * AI_InvalidArgumentError and sent nothing), and its per-model substitutions rewrite a shape a model
- * rejects with a warning (a budget on Haiku 5.5 becomes bare adaptive, the display dropped; `disabled`
- * on Sonnet 5.5 becomes `between_tools`). So every family's shape is read on the request body the
- * real provider sends over a scripted transport, with the stream's warnings — ZERO: the house sends
- * each model what it takes, and nothing is rewritten on the way out. No network, no key.
+ * before any request, and its per-model substitutions rewrite a shape a model rejects with a
+ * warning (a budget on Haiku 5.5 becomes bare adaptive, the display dropped). So each shape below is
+ * read on the request body the real provider sends over a scripted transport, with the stream's
+ * warnings — ZERO on these rows: nothing is rewritten on the way out. No network, no key. (For
+ * 'none' the rows are models whose `disabled` the installed package sends as it is; where the
+ * package swaps that setting for a model, the body leaves without it and the report of what the
+ * request carried says so — the request-body suite's case.)
  */
 type ThinkingWire = WireBody & {
   thinking?: Record<string, unknown>;
@@ -220,11 +214,10 @@ async function wireRequest(
 describe('the Anthropic adapter at the floor carries the built options to the wire — nothing refused, nothing rewritten', () => {
   const adaptiveSummarized = { type: 'adaptive', display: 'summarized' };
   test.each([
-    // effort 'none' — the family's explicit off, as sent
+    // effort 'none' — the API's explicit off, as sent
     ['claude-sonnet-5', 'none', { type: 'disabled' }, undefined],
     ['claude-opus-4-8', 'none', { type: 'disabled' }, undefined],
     ['claude-haiku-5-5', 'none', { type: 'disabled' }, undefined],
-    ['claude-sonnet-5-5', 'none', { type: 'between_tools' }, undefined],
     // 'auto' and the levels — adaptive with the text shown, the level under output_config; a budget on Haiku 4.x
     ['claude-haiku-5-5', 'low', adaptiveSummarized, 'low'],
     ['claude-haiku-4-5', 'low', { type: 'enabled', budget_tokens: 5000 }, undefined],

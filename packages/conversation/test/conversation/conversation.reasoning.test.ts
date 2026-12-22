@@ -107,7 +107,7 @@ describe('Conversation.generateStream — reasoning text streams for every shipp
 // THE EXPLICIT OFF ON THE WIRE. From the fifth generation on, a request with no thinking block runs
 // adaptive thinking — the model decides, and on short questions it does think (a consumer measured
 // Sonnet 5 at 'none' reasoning on 19 of 50 rows, 80–427 reasoning tokens each, 2026-11-04). So 'none'
-// sends the family's explicit off (AnthropicModelRules.thinkingOff) and a row carries NO reasoning:
+// sends the API's explicit off (`thinking: disabled`) and a row carries NO reasoning:
 // three short questions, each its own row — reasoningTokens 0 and no reasoning text on every one.
 describe("Conversation.generateStream — effort 'none' is thinking OFF on the wire (Sonnet 5)", () => {
   const testIfKey = process.env.ANTHROPIC_API_KEY ? test : test.skip;

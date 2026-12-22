@@ -334,12 +334,12 @@ export type GenerateStreamParams = {
    * The reasoning effort the side utterance ({@link GenerateStreamParams.sideUtterance}) is asked
    * at. This library keeps no catalog and applies NO default: the caller names the least thinking the model in hand
    * OFFERS — `none` only where it is a real off switch (a level the model lists: OpenAI, xAI; on
-   * Anthropic the explicit off the model's family takes, `AnthropicModelRules.thinkingOff` — a
-   * request without a thinking block is the model's adaptive default from the fifth generation
-   * on, never off; `AnthropicModelRules.leastEffort` names the least per model), else the model's
-   * lowest listed level. Gemini 3 and later have no off switch —
-   * `low` is their least — and neither do Fable, Mythos or Opus from 5.5 on: `none` on any of them
-   * is refused by `buildProviderOptions` (the call has no line; the step runs without it). Absent,
+   * Anthropic the API's explicit `thinking: disabled`, where the caller's list says the model
+   * takes it — a request without a thinking block is the model's adaptive default from the fifth
+   * generation on, never off), else the model's lowest listed level. Gemini 3 and later have no
+   * off switch — `low` is their least, and `none` there is refused by `buildProviderOptions` (the
+   * call has no line; the step runs without it); a Claude model that has no off setting refuses
+   * the request itself, and the call has no line either. Absent,
    * no level is named and the provider's default shape rides, exactly as on a step
    * with no level — never a no-thinking completion by default: that premise sent Gemini a request
    * with no thinking config at all, which is the model's own dynamic default, the opposite of
@@ -427,7 +427,8 @@ export type StreamPart =
        * The thinking level word this step's request CARRIED — read from the provider package's own
        * report of the body it sent (`RequestedEffort.carried`), never from the level asked; absent
        * when the body carried none (`auto`, a level omitted after a refusal, an id the library says
-       * does not reason, a budget sent for a level). What a check that proves a level reads.
+       * does not reason, a budget sent for a level). `none` when the body held the provider's off
+       * setting, and only then. What a check that proves a level reads.
        */
       carriedEffort?: string;
     }
@@ -3598,25 +3599,19 @@ export class Conversation {
         // swaps it for bare adaptive with a warning, the display dropped).
         Object.assign(anthropicOpts, AnthropicModelRules.thinkingOn(modelString ?? '', effort));
       } else if (effort === 'none') {
-        // 'none' is the EXPLICIT off, in the vendor's word for this model's family
-        // (AnthropicModelRules.thinkingOff). A request with no thinking block is NOT off from the
-        // fifth generation on — Sonnet 5, Opus 5 and every 5.5 run adaptive thinking by default, and
-        // do think (Sonnet 5 reasoned on 19 of 50 short questions sent "at none" with nothing in the
-        // block, 80–427 reasoning tokens a row, measured 2026-11-04) — so this branch, which set
-        // nothing for 'none' ("the one off switch" was a fourth-generation reading), sent the
-        // opposite of off there. A family with no off switch at all (Fable, Mythos, Opus from 5.5
-        // on: `disabled` and `between_tools` alike are refused, HTTP 400) makes 'none' a caller's
-        // error, refused by name exactly as on Gemini: the least those models offer is effort
-        // 'low', and the caller's catalog names it (AnthropicModelRules.leastEffort). Sonnet 5.5's
-        // off is `between_tools`, a shape @ai-sdk/anthropic carries from 3.0.125 — the floor here
-        // (^3.0.138) admits it; 3.0.107 refused the literal in its options schema before any request.
-        const off = AnthropicModelRules.thinkingOff(modelString ?? '');
-        if (!off) {
-          throw new Error(
-            `'none' is not a thinking level Anthropic offers on ${modelString}: thinking is always on there — no off switch — ask for the model's lowest listed level ('low'), never 'none'`
-          );
-        }
-        anthropicOpts.thinking = off;
+        // 'none' is the EXPLICIT off, in the API's one plain setting for it, on EVERY Claude model.
+        // A request with no thinking block is NOT off from the fifth generation on — those models
+        // run adaptive thinking by default, and do think (Sonnet 5 reasoned on 19 of 50 short
+        // questions sent "at none" with nothing in the block, 80–427 reasoning tokens a row,
+        // measured 2026-11-04) — so off is always said. WHICH MODELS TAKE THE SETTING IS NOT THIS
+        // LIBRARY'S TO KNOW: no rule by family or generation is asked and nothing is refused by
+        // name here (such a rule stood here and was wrong for the next version the vendor
+        // released). A model that has no such setting answers with its own refusal (HTTP 400, in
+        // the provider's words), or the installed provider package swaps the setting with a
+        // warning; a caller that keeps a list of what each model accepts asks once and reads what
+        // the request really carried (`RequestedEffort.carried` answers 'none' only for a body
+        // that held this setting).
+        anthropicOpts.thinking = { type: 'disabled' };
       }
       if (params.responseSchema !== undefined) {
         // THE STRUCTURED OUTPUT MODE IS THE HOUSE'S DECISION, said from the API's documented limits
@@ -4538,15 +4533,16 @@ export class Conversation {
     // whole sentences before the cut. Retries stay off (maxRetries 0): the degradation is free —
     // the round runs on. The call asks for the LEAST thinking the model in hand offers, as the
     // caller's catalog names it (`utteranceEffort`: `none` only where that is a real off switch — a
-    // listed level, or the explicit off an Anthropic family takes (`AnthropicModelRules.thinkingOff`;
-    // a request with no thinking block THINKS from the fifth generation on) — else the model's
-    // lowest listed level; Gemini, Fable, Mythos and Opus from 5.5 on have no off switch, so `low`).
+    // listed level, or on a Claude model the API's explicit `thinking: disabled` where the caller's
+    // list says the model takes it (a request with no thinking block THINKS from the fifth
+    // generation on) — else the model's lowest listed level; Gemini has no off switch, so `low`).
     // No default of this library's rides in its place: with no effort named, no level is sent and
     // the provider's default shape stands, as on a step with no level. A model whose provider
     // refuses the value asked (GPT-6 Astra lists no `none`) is not this call's to know —
     // `RequestedEffort` (under the transport layer) hears the refusal once, re-issues with the
-    // effort omitted and remembers it; a value this library itself refuses (`none` on Google, on
-    // Fable, on Opus 5.5) fails the call before it is made — no line.
+    // effort omitted and remembers it; a value this library itself refuses (`none` on Google) fails
+    // the call before it is made, and a Claude model that refuses `thinking: disabled` fails it at
+    // the provider — no line either way.
     let text = '';
     let lineEnded = false;
     let failure: unknown;
