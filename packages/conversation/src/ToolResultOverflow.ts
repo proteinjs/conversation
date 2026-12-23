@@ -47,10 +47,33 @@ export type ReadToolResultArgs = {
   id: string;
   /** 1-based first line of the range (default 1). */
   from?: number;
-  /** Lines in the range, or matches for a search (default 200, at most 1,000). */
+  /**
+   * The part of line `from` at which the range starts, when that line is long and is read in parts
+   * (1-based, default 1). It means nothing with `find`.
+   */
+  part?: number;
+  /** Lines in the range, or matches for a search (default 200, at most 1,000); a part of a long line counts as one. */
   lines?: number;
-  /** Literal text to search for (case-insensitive) — the matching lines with their numbers, instead of a range. */
+  /**
+   * Literal text to search for (case-insensitive) — the matching lines with their numbers, instead of a
+   * range; of a long line, the parts that hold a match.
+   */
   find?: string;
+};
+
+/**
+ * One piece of a kept result as the read tool hands it out: a whole line, or, where a line is longer
+ * than the head's length, one of its consecutive parts of at most that length.
+ */
+type ReadPiece = {
+  /** The line's 1-based number in the kept text. It never changes, however the line is read. */
+  line: number;
+  /** The piece's 1-based place in its line; 1 of 1 for a whole line. */
+  part: number;
+  parts: number;
+  /** Where the piece begins in its line (0 for a whole line and for a first part). */
+  at: number;
+  text: string;
 };
 
 /** The symbol `buildAiSdkTools` stashes resolved multimodal content parts under (a registry symbol, shared by key). */
@@ -72,11 +95,20 @@ type TextPartLike = { type?: string; text?: string };
  * through {@link READ_TOOL_NAME}: a range of lines, or a search for literal text. The per-turn
  * budget's eviction ({@link evicted}) hands out the same pointer, so a result evicted from the
  * request is re-openable instead of gone.
+ *
+ * THE READ TOOL RETURNS THE PART THAT WAS ASKED FOR. A kept result is read in pieces: a line, or,
+ * where a line is longer than the head's length, one of its consecutive parts, written with its
+ * line's number and its place in the line. A read is itself bound by the ceiling, so a read that
+ * returned whole lines could come back larger than the ceiling, be set aside again under the
+ * read's own id, and show the model the head once more, whatever it asked: a result that is one
+ * long line, and every result that is not a string (one line, its JSON), could never be read past
+ * its head. Read in pieces, no read is larger than the ceiling and none comes back set aside.
  */
 export class ToolResultOverflow {
   static readonly READ_TOOL_NAME = 'read_tool_result';
 
   private static readonly HEAD_LINES = 40;
+  /** The head's length in characters, and the length of one part of a long line as the read tool hands it out. */
   private static readonly HEAD_CHARS = 4_000;
   private static readonly READ_LINES_DEFAULT = 200;
   private static readonly READ_LINES_MAX = 1_000;
@@ -119,20 +151,28 @@ export class ToolResultOverflow {
         description:
           'Open a tool result that was set aside because it was too large to enter the conversation whole. ' +
           'Read a range of its lines (from, lines) or search it for literal text (find). ' +
+          'A line longer than 4,000 characters is read in parts: each part is marked with its line and its place ' +
+          'in the line, a range can start at a part (from, part), and a search returns the parts that hold a match. ' +
           'The message that replaced the result names its id.',
         parameters: {
           type: 'object',
           properties: {
             id: { type: 'string', description: 'The set-aside result’s id, as the message that replaced it names it.' },
             from: { type: 'number', description: '1-based first line to read (default 1).' },
+            part: {
+              type: 'number',
+              description:
+                'The part of line `from` to start at, when that line is long and is read in parts (1-based, default 1). Not used with find.',
+            },
             lines: {
               type: 'number',
-              description: 'How many lines to read, or how many matches to return (default 200, at most 1000).',
+              description:
+                'How many lines to read, or how many matches to return (default 200, at most 1000). A part of a long line counts as one.',
             },
             find: {
               type: 'string',
               description:
-                'Literal text to search for (case-insensitive): returns the matching lines with their numbers instead of a range.',
+                'Literal text to search for (case-insensitive): returns the matching lines with their numbers instead of a range; of a long line, the parts that hold a match.',
             },
           },
           required: ['id'],
@@ -245,54 +285,64 @@ export class ToolResultOverflow {
     );
   }
 
-  /** The read door: a numbered range, or the matching lines of a literal search — never more than the ceiling. */
+  /**
+   * The read door: a range of numbered pieces, or the pieces of a literal search that hold a match — never
+   * more than the ceiling. A piece is a line, or one part of a line longer than the head's length; a range
+   * returns up to `lines` pieces from line `from` and its part `part`, and its header says which lines it
+   * holds and, when it ends inside a long line, the line and part to continue from.
+   */
   private read(args: ReadToolResultArgs): string {
     const record = this.args.registry.get(String(args.id ?? ''));
     if (!record) {
       return `No set-aside tool result has id "${String(args.id ?? '')}".`;
     }
-    const all = record.text.split('\n');
-    const total = all.length;
+    const pieces = ToolResultOverflow.pieces(record.text);
+    const total = pieces[pieces.length - 1].line;
     const limit = ToolResultOverflow.clamp(
       args.lines ?? ToolResultOverflow.READ_LINES_DEFAULT,
       1,
       ToolResultOverflow.READ_LINES_MAX
     );
-    let header: string;
-    let body: string[];
     if (typeof args.find === 'string' && args.find.length > 0) {
-      const needle = args.find.toLowerCase();
-      const matches: string[] = [];
-      let found = 0;
-      for (let i = 0; i < all.length; i++) {
-        if (all[i].toLowerCase().includes(needle)) {
-          found++;
-          if (matches.length < limit) {
-            matches.push(`${i + 1}: ${all[i]}`);
-          }
-        }
-      }
-      header = `Matches for "${args.find}" in tool result "${record.id}" (${record.toolName}, ${ToolResultOverflow.n(total)} lines): ${ToolResultOverflow.n(matches.length)} of ${ToolResultOverflow.n(found)} shown.`;
-      body = matches;
-    } else {
-      const from = ToolResultOverflow.clamp(Math.floor(args.from ?? 1), 1, total);
-      const to = Math.min(total, from + limit - 1);
-      header = `Lines ${ToolResultOverflow.n(from)}–${ToolResultOverflow.n(to)} of ${ToolResultOverflow.n(total)} (tool result "${record.id}", ${record.toolName}).`;
-      body = all.slice(from - 1, to).map((line, i) => `${from + i}: ${line}`);
+      const find = args.find;
+      const matching = ToolResultOverflow.matching(pieces, find);
+      return this.withinCeiling(
+        matching.slice(0, limit),
+        (shown) =>
+          `Matches for "${find}" in tool result "${record.id}" (${record.toolName}, ${ToolResultOverflow.n(total)} lines): ${ToolResultOverflow.n(shown.length)} of ${ToolResultOverflow.n(matching.length)} shown.`
+      );
     }
-    return this.withinCeiling(header, body);
+    const from = ToolResultOverflow.clamp(Math.floor(args.from ?? 1), 1, total);
+    const first = pieces.findIndex((piece) => piece.line === from);
+    const start = first + ToolResultOverflow.clamp(Math.floor(args.part ?? 1), 1, pieces[first].parts) - 1;
+    return this.withinCeiling(pieces.slice(start, start + limit), (shown) => {
+      const head = shown[0];
+      const last = shown[shown.length - 1];
+      return (
+        `Lines ${ToolResultOverflow.n(head.line)}–${ToolResultOverflow.n(last.line)} of ${ToolResultOverflow.n(total)} (tool result "${record.id}", ${record.toolName}).` +
+        (head.part > 1 ? ` It starts at part ${head.part} of line ${head.line}.` : '') +
+        (last.part < last.parts
+          ? ` Line ${last.line} goes on: continue with from ${last.line}, part ${last.part + 1}.`
+          : '')
+      );
+    });
   }
 
-  /** A read is itself a tool result: it stays under the ceiling, cut from the end with the cut named. */
-  private withinCeiling(header: string, body: string[]): string {
-    let lines = body;
-    let text = [header, ...lines].join('\n');
-    while (this.args.countTokens(text) > this.args.ceiling.tokensPerResult && lines.length > 1) {
-      lines = lines.slice(0, Math.max(1, Math.floor(lines.length / 2)));
+  /**
+   * A read is itself a tool result: it stays under the ceiling. Its pieces are halved from the end until it
+   * fits, and the cut names the line and part to continue from. While the text is over the ceiling there is
+   * more than one piece to halve, for any ceiling larger than one piece (the head assumes as much of itself).
+   */
+  private withinCeiling(pieces: ReadPiece[], header: (shown: ReadPiece[]) => string): string {
+    let shown = pieces;
+    let text = [header(shown), ...shown.map(ToolResultOverflow.written)].join('\n');
+    while (this.args.countTokens(text) > this.args.ceiling.tokensPerResult && shown.length > 1) {
+      shown = shown.slice(0, Math.max(1, Math.floor(shown.length / 2)));
+      const next = pieces[shown.length];
       text = [
-        header,
-        ...lines,
-        `[cut at the ${ToolResultOverflow.n(this.args.ceiling.tokensPerResult)}-token limit after ${ToolResultOverflow.n(lines.length)} lines — ask for fewer lines]`,
+        header(shown),
+        ...shown.map(ToolResultOverflow.written),
+        `[cut at the ${ToolResultOverflow.n(this.args.ceiling.tokensPerResult)}-token limit after ${ToolResultOverflow.n(shown.length)} of the ${ToolResultOverflow.n(pieces.length)} asked for — continue with from ${next.line}${next.parts > 1 ? `, part ${next.part}` : ''}]`,
       ].join('\n');
     }
     return text;
@@ -342,6 +392,80 @@ export class ToolResultOverflow {
 
   private static lineCount(text: string): number {
     return text.length === 0 ? 0 : text.split('\n').length;
+  }
+
+  /** A kept text as the read door hands it out, piece by piece, in order. A line's number is the text's own. */
+  private static pieces(text: string): ReadPiece[] {
+    const pieces: ReadPiece[] = [];
+    text.split('\n').forEach((line, index) => {
+      const starts = ToolResultOverflow.partStarts(line);
+      starts.forEach((at, p) => {
+        pieces.push({
+          line: index + 1,
+          part: p + 1,
+          parts: starts.length,
+          at,
+          text: line.slice(at, p + 1 < starts.length ? starts[p + 1] : line.length),
+        });
+      });
+    });
+    return pieces;
+  }
+
+  /**
+   * Where each part of a line begins: one part for a line within the head's length, else consecutive
+   * parts of at most that length, never cut between the two halves of one character.
+   */
+  private static partStarts(line: string): number[] {
+    const starts = [0];
+    while (line.length - starts[starts.length - 1] > ToolResultOverflow.HEAD_CHARS) {
+      let next = starts[starts.length - 1] + ToolResultOverflow.HEAD_CHARS;
+      const code = line.charCodeAt(next);
+      if (code >= 0xdc00 && code <= 0xdfff) {
+        next--;
+      }
+      starts.push(next);
+    }
+    return starts;
+  }
+
+  /**
+   * The pieces that hold a match of `find` (case-insensitive), in order. A line matches as it always did;
+   * of a long line, each part a match touches is returned, so a match that crosses two parts returns both.
+   */
+  private static matching(pieces: ReadPiece[], find: string): ReadPiece[] {
+    const needle = find.toLowerCase();
+    const matching: ReadPiece[] = [];
+    for (let i = 0; i < pieces.length; i += pieces[i].parts) {
+      const ofLine = pieces.slice(i, i + pieces[i].parts);
+      const line = ofLine
+        .map((piece) => piece.text)
+        .join('')
+        .toLowerCase();
+      const hit = new Set<ReadPiece>();
+      let p = 0;
+      for (let at = line.indexOf(needle); at !== -1 && hit.size < ofLine.length; at = line.indexOf(needle, at + 1)) {
+        while (p < ofLine.length - 1 && ofLine[p].at + ofLine[p].text.length <= at) {
+          p++;
+        }
+        for (let q = p; q < ofLine.length && (q === p || ofLine[q].at < at + needle.length); q++) {
+          hit.add(ofLine[q]);
+        }
+      }
+      ofLine.forEach((piece) => {
+        if (hit.has(piece)) {
+          matching.push(piece);
+        }
+      });
+    }
+    return matching;
+  }
+
+  /** A piece as the read door writes it: a whole line with its number; a part with its line's number and its place in the line. */
+  private static written(piece: ReadPiece): string {
+    return piece.parts === 1
+      ? `${piece.line}: ${piece.text}`
+      : `${piece.line} (part ${piece.part} of ${piece.parts}): ${piece.text}`;
   }
 
   private static clamp(value: number, min: number, max: number): number {

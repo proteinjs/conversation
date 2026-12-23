@@ -308,6 +308,130 @@ describe('Conversation — toolResultCeiling: an oversized tool result never ent
     TIMEOUT
   );
 
+  /**
+   * THE READ TOOL RETURNS THE PART THAT WAS ASKED FOR. A kept result is read in pieces: a line, or, where a line is
+   * longer than the head's 4,000 characters, one of its consecutive parts, marked with its line and its place in the
+   * line. So a result that is one long line, and a result that is data (one line, its JSON), can be read to its last
+   * character, no read is larger than the ceiling, and none comes back set aside. Before this a read returned whole
+   * lines, the ceiling set the read aside again under the read's own id, and the model was handed the head once more.
+   */
+  const READ_CEILING = 5_000;
+  /** One line, no line break: 3,000 numbered words (about 8,000 tokens, seven parts), every word findable. */
+  const ONE_LINE = Array.from({ length: 3_000 }, (_, i) => `word${i}`).join(' ');
+  /** Data: one line as JSON (about 9,600 tokens, eight parts). */
+  const DATA = {
+    rows: Array.from({ length: 600 }, (_, i) => ({ id: i, name: `row-${i}`, note: 'kept whole' })),
+    last: 'the-last-value',
+  };
+  const THREE_LINES = ['a short first line', ONE_LINE, 'the third line, short'].join('\n');
+  const fetchTool: Function = {
+    definition: {
+      name: 'Fetch',
+      description: 'Fetch a document.',
+      parameters: { type: 'object', properties: { what: { type: 'string' } }, required: ['what'] },
+    },
+    call: async ({ what }: { what: string }) =>
+      what === 'data' ? DATA : what === 'three lines' ? THREE_LINES : ONE_LINE,
+  };
+  /** The parts of long lines a read handed out, in order: each with its line, its place in the line, and its text. */
+  const partsIn = (read: string) =>
+    read.split('\n').flatMap((line) => {
+      const mark = /^(\d+) \(part (\d+) of (\d+)\): /.exec(line);
+      return mark
+        ? [{ line: Number(mark[1]), part: Number(mark[2]), of: Number(mark[3]), text: line.slice(mark[0].length) }]
+        : [];
+    });
+  /** A reply: the scripted model fetches `what`, then makes the reads; what the last request carried, and what the store kept. */
+  const readBack = async (what: string, reads: string[]) => {
+    const kept: ToolResultRecord[] = [];
+    const { model, prompts } = scriptedModel([
+      { type: 'tool', toolName: 'Fetch', input: JSON.stringify({ what }) },
+      ...reads.map((input) => ({ type: 'tool' as const, toolName: ToolResultOverflow.READ_TOOL_NAME, input })),
+      { type: 'text', text: 'done' },
+    ]);
+    const result = await buildConversation([fetchTool]).generateResponse({
+      messages: ['read it'],
+      model: model as never,
+      toolResultCeiling: { tokensPerResult: READ_CEILING, store: { keep: (record) => void kept.push(record) } },
+    });
+    expect(result.text).toBe('done');
+    const [pointer, ...carried] = toolResultTexts(prompts()[reads.length + 1]);
+    return { pointer, reads: carried, kept };
+  };
+
+  test.each<{ row: string; holds: () => Promise<void> }>([
+    {
+      row: 'a result that is one line over the ceiling is read to its last characters by ranges, each read under the ceiling, and only the result itself is ever kept',
+      holds: async () => {
+        const { pointer, reads, kept } = await readBack('one line', [
+          '{"id":"tc-1"}',
+          '{"id":"tc-1","from":1,"part":4,"lines":3}',
+          '{"id":"tc-1","from":1,"part":7}',
+        ]);
+        // The transcript carries the line's head and its pointer, never the line.
+        expect(pointer).toContain('Tool result set aside:');
+        expect(pointer).toContain('tool result "tc-1"');
+        expect(pointer).toContain('word0 word1 ');
+        expect(pointer).not.toContain('word2999');
+        // The first read is cut to the ceiling and names the line and part to go on from.
+        expect(partsIn(reads[0]).map((piece) => piece.part)).toEqual([1, 2, 3]);
+        expect(reads[0]).toContain('from 1, part 4');
+        // The three reads together are the line, part by part, to its last word.
+        const parts = reads.flatMap(partsIn);
+        expect(parts.map((piece) => `${piece.line}:${piece.part}/${piece.of}`)).toEqual(
+          [1, 2, 3, 4, 5, 6, 7].map((part) => `1:${part}/7`)
+        );
+        expect(parts.map((piece) => piece.text).join('') === ONE_LINE).toBe(true);
+        expect(reads.map(countTokens).every((tokens) => tokens <= READ_CEILING)).toBe(true);
+        // No read was set aside again under its own id.
+        expect(kept.map((record) => record.id)).toEqual(['tc-1']);
+      },
+    },
+    {
+      row: 'a search for words near the end of that line returns the part that holds them, far under the ceiling, and a match across two parts returns both',
+      holds: async () => {
+        const across = ONE_LINE.substring(3_990, 4_010);
+        const { reads, kept } = await readBack('one line', [
+          '{"id":"tc-1","find":"word2990 word2991"}',
+          JSON.stringify({ id: 'tc-1', find: across }),
+        ]);
+        expect(partsIn(reads[0]).map((piece) => `${piece.line}:${piece.part}/${piece.of}`)).toEqual(['1:7/7']);
+        expect(reads[0]).toContain('word2990 word2991');
+        expect(countTokens(reads[0])).toBeLessThan(READ_CEILING / 5);
+        expect(partsIn(reads[1]).map((piece) => piece.part)).toEqual([1, 2]);
+        expect(kept.map((record) => record.id)).toEqual(['tc-1']);
+      },
+    },
+    {
+      row: 'a result that is data over the ceiling is read to its end the same way',
+      holds: async () => {
+        const { pointer, reads, kept } = await readBack('data', [
+          '{"id":"tc-1"}',
+          '{"id":"tc-1","from":1,"part":3,"lines":3}',
+          '{"id":"tc-1","from":1,"part":6,"lines":3}',
+        ]);
+        expect(pointer).toContain('Tool result set aside:');
+        const parts = reads.flatMap(partsIn);
+        expect(parts.map((piece) => piece.part)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+        expect(parts.map((piece) => piece.text).join('') === JSON.stringify(DATA)).toBe(true);
+        expect(reads[2]).toContain('"last":"the-last-value"}');
+        expect(reads.map(countTokens).every((tokens) => tokens <= READ_CEILING)).toBe(true);
+        expect(kept.map((record) => record.id)).toEqual(['tc-1']);
+      },
+    },
+    {
+      row: 'in a result of a short line, a long line and a short line, the third line is still line 3',
+      holds: async () => {
+        const { reads } = await readBack('three lines', [
+          '{"id":"tc-1","from":3,"lines":1}',
+          '{"id":"tc-1","find":"third line"}',
+        ]);
+        expect(reads[0]).toBe(['Lines 3–3 of 3 (tool result "tc-1", Fetch).', '3: the third line, short'].join('\n'));
+        expect(reads[1].split('\n')[1]).toBe('3: the third line, short');
+      },
+    },
+  ])('the read tool returns the part that was asked for: $row', ({ holds }) => holds(), TIMEOUT);
+
   test('without toolResultCeiling nothing changes: the read tool is not offered', async () => {
     const { model } = scriptedModel([{ type: 'text', text: 'done' }]);
     await buildConversation([globTool]).generateResponse({ messages: ['hi'], model: model as never });
