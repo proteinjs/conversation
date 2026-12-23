@@ -236,6 +236,23 @@ export type GenerateStreamParams = {
    */
   beforeRequest?: (request: OutgoingRequest) => void;
   /**
+   * THIS CALL'S OWN TOOL-RESULT BUDGET, used in place of the conversation's
+   * ({@link ConversationParams.toolResultTokenBudget}) for every request this call sends: a
+   * number, or a function of the call's first outgoing request that answers one. One conversation
+   * can serve models whose windows differ several times over, and what the rest of a request holds
+   * differs by caller and by call, so the room a call has for tool results is the caller's to
+   * measure, its own way. A function is asked ONCE, at the first request the call projects,
+   * whatever round that is, with that request as it stands before the budget acts (its messages,
+   * `modelString`, `provider` and `stepNumber` 0). Its answer is held for the whole call: every
+   * later step, every round the call starts again (a restart, a cut, a continuation, a step run
+   * again on another model) and every side prompt built over the transcript. Zero or less means no
+   * budget, for a number and for a function's answer alike; a caller that means "no room" answers
+   * 1. Absent, the conversation's number stands, exactly as before. Synchronous by design, as
+   * `beforeRequest` is: a count, never I/O. The object tool loop does not take it yet and keeps
+   * the conversation's number.
+   */
+  toolResultTokenBudget?: number | ((firstRequest: OutgoingRequest) => number);
+  /**
    * The per-result ceiling ({@link ToolResultCeiling}): a tool result over `tokensPerResult`
    * never enters the transcript whole — it is set aside (the whole kept: the conversation's own
    * registry, and the store's durable record) and its head + a pointer take its place; the model
@@ -884,6 +901,8 @@ export class Conversation {
     // runs a deferred search cannot be cut — its continuation would carry blocks behind the open
     // call, and only this step's response carries the search's result.
     let stepOpenOnServerTool = false;
+    // The call's projection settings, made once for the call: every request it projects reads the
+    // same ones, so the call's own tool-result budget is asked once and held here.
     const projection = {
       provider,
       tools: allTools,
@@ -891,6 +910,7 @@ export class Conversation {
       beforeRequest: params.beforeRequest,
       overflow,
       stableSystemBlocks: built.stableSystemBlocks,
+      toolResultBudget: Conversation.heldToolResultBudget(params.toolResultTokenBudget),
     };
 
     // WHAT THIS TURN HANDS OVER AS ITS USE: the steps its calls finished, each kept as it finishes
@@ -3182,9 +3202,13 @@ export class Conversation {
    * request ({@link withoutThinkingParts}), before the cache marks are placed. No record is kept
    * between requests and none is needed: the shortenings are replayed from the start before every
    * request over a list that only grows, so what one request replaced the next replaces too, and a
-   * reply that left once without its thinking leaves without it from then on. A request that shortens
-   * nothing is sent as it is, and no other provider's request is touched. Which Claude models check is
-   * not asked: no list of models stands here, and a model that never checked gives its notes up too.
+   * reply that left once without its thinking leaves without it from then on. A call's own budget is
+   * asked once and held for the call for the same reason: with one number for a call the replay stays
+   * a pure function of that growing list, where an answer that differed by request could replace a
+   * different set at a later request and put back a result an earlier request had replaced. A request
+   * that shortens nothing is sent as it is, and no other provider's request is touched. Which Claude
+   * models check is not asked: no list of models stands here, and a model that never checked gives its
+   * notes up too.
    */
   private projectOutgoingStepMessages(
     stepMessages: ModelMessage[],
@@ -3203,15 +3227,22 @@ export class Conversation {
       stableSystemBlocks?: number;
       /** Whether a shortening that ran before this projection (the screenshot shortening) replaced anything in the messages. */
       shortened?: boolean;
+      /** The call's own tool-result budget, held for the call ({@link heldToolResultBudget}); absent, the conversation's number stands. */
+      toolResultBudget?: (firstRequest: OutgoingRequest) => number;
     }
   ): ModelMessage[] {
     let next = stepMessages;
     let shortened = args.shortened === true;
-    if (this.params.toolResultTokenBudget != null) {
+    // A call that gives a budget uses it in place of the conversation's number. The request handed
+    // to it is this one as it stands before the budget acts; only the call's first is ever read.
+    const budget = args.toolResultBudget
+      ? args.toolResultBudget({ messages: next, modelString: args.modelString, provider: args.provider, stepNumber: 0 })
+      : this.params.toolResultTokenBudget;
+    if (budget != null) {
       const overflow = args.overflow;
       const withinBudget = Conversation.pruneToolResultsOverBudget(
         next,
-        this.params.toolResultTokenBudget,
+        budget,
         undefined,
         undefined,
         overflow ? (part, text) => overflow.evicted(part, text) : undefined
@@ -3259,6 +3290,24 @@ export class Conversation {
       countTokens: Conversation.countToolResultTokens,
       logger: this.logger,
     });
+  }
+
+  /**
+   * A call's own tool-result budget as its projection settings carry it
+   * (`GenerateStreamParams.toolResultTokenBudget`): none when the call gives none, a number as it
+   * is, and a function asked once, with the first request it is handed, its answer held from then on.
+   */
+  private static heldToolResultBudget(
+    budget: GenerateStreamParams['toolResultTokenBudget']
+  ): ((firstRequest: OutgoingRequest) => number) | undefined {
+    if (budget == null) {
+      return undefined;
+    }
+    if (typeof budget === 'number') {
+      return () => budget;
+    }
+    let held: { answer: number } | undefined;
+    return (firstRequest) => (held ??= { answer: budget(firstRequest) }).answer;
   }
 
   /** The provider's count of the last finished step's request (the SDK's step usage). */

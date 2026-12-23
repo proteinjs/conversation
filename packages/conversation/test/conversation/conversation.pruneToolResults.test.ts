@@ -1,6 +1,6 @@
 import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
 import { encoding_for_model } from 'tiktoken';
-import { Conversation } from '../../src/Conversation';
+import { Conversation, GenerateStreamParams, OutgoingRequest } from '../../src/Conversation';
 import { ConversationSkill } from '../../src/ConversationSkill';
 import { Function } from '../../src/Function';
 import { MessageModerator } from '../../src/history/MessageModerator';
@@ -244,12 +244,16 @@ describe('a request that shortened something sends a Claude model no thinking ba
     ]);
   };
 
-  /** The reply: a scripted model of `provider` plays the steps; every request's prompt is kept as the provider saw it. */
+  /**
+   * The reply: a scripted model of `provider` plays the steps; every request's prompt is kept as the provider saw it.
+   * `limits` are the conversation's own; `call` is what the one call is given beside its messages and its model.
+   */
   const reply = async (
     provider: string,
     modelId: string,
     steps: Step[],
-    limits: { toolResultTokenBudget?: number; toolImageRetention?: number }
+    limits: { toolResultTokenBudget?: number; toolImageRetention?: number },
+    call: Pick<GenerateStreamParams, 'toolResultTokenBudget'> = {}
   ): Promise<unknown[][]> => {
     const prompts: unknown[][] = [];
     const model = new MockLanguageModelV3({
@@ -283,7 +287,7 @@ describe('a request that shortened something sends a Claude model no thinking ba
       skills: [skill],
       ...limits,
     });
-    const result = await conversation.generateResponse({ messages: ['go'], model: model as never });
+    const result = await conversation.generateResponse({ messages: ['go'], model: model as never, ...call });
     expect(result.text).toBe('done');
     expect(prompts).toHaveLength(steps.length);
     return prompts;
@@ -361,6 +365,87 @@ describe('a request that shortened something sends a Claude model no thinking ba
         { thinking: 1, results: ['whole', 'whole', 'whole'] },
         { thinking: 0, results: ['replaced', 'replaced', 'whole', 'whole'] },
       ]);
+    },
+    TIMEOUT
+  );
+
+  /**
+   * A CALL MAY CARRY ITS OWN TOOL-RESULT BUDGET. One conversation can serve models whose windows differ several
+   * times over, so a call may be given the number for its own requests: a number, or a function of the call's
+   * first outgoing request. In every row the same three results arrive in one step, as in the case above.
+   */
+  const THREE_IN_ONE_STEP: Step[] = [
+    { thinking: 'signed', calls: ['read', 'read', 'read'] },
+    { thinking: 'signed', calls: ['note'] },
+    { thinking: 'signed', text: 'done' },
+  ];
+  const ROOM_FOR_TEN = BIG_TOKENS * 10;
+  /** Nothing is set aside, so every thinking part goes back. */
+  const ALL_WHOLE = [
+    { thinking: 0, results: [] },
+    { thinking: 1, results: ['whole', 'whole', 'whole'] },
+    { thinking: 2, results: ['whole', 'whole', 'whole', 'whole'] },
+  ];
+  /** The two oldest are replaced one request late, and that request holds no thinking part. */
+  const TWO_REPLACED_ONE_REQUEST_LATE = [
+    { thinking: 0, results: [] },
+    { thinking: 1, results: ['whole', 'whole', 'whole'] },
+    { thinking: 0, results: ['replaced', 'replaced', 'whole', 'whole'] },
+  ];
+
+  test.each<{
+    row: string;
+    /** The conversation's own number; it has none when this is absent. */
+    conversation?: number;
+    /** The call's own budget; `asked` takes every request a function is asked with. */
+    own: (asked: OutgoingRequest[]) => NonNullable<GenerateStreamParams['toolResultTokenBudget']>;
+    requests: typeof ALL_WHOLE;
+    askedOnce?: true;
+  }>([
+    {
+      row: 'the call’s answer wins over the conversation’s number',
+      conversation: BUDGET,
+      own: () => () => ROOM_FOR_TEN,
+      requests: ALL_WHOLE,
+    },
+    {
+      row: 'a call’s number acts as the conversation’s does',
+      own: () => BUDGET,
+      requests: TWO_REPLACED_ONE_REQUEST_LATE,
+    },
+    {
+      row: 'a function is asked once, with the call’s first request, and its first answer is held',
+      conversation: BUDGET,
+      // Room for ten when first asked, and 1 (no room) from then on.
+      own: (asked) => (request) => (asked.push(request) === 1 ? ROOM_FOR_TEN : 1),
+      requests: ALL_WHOLE,
+      askedOnce: true,
+    },
+  ])(
+    'a call may carry its own tool-result budget: $row',
+    async ({ conversation, own, requests, askedOnce }) => {
+      const asked: OutgoingRequest[] = [];
+      const sent = held(
+        await reply(
+          'anthropic.messages',
+          'claude-opus-5-6',
+          THREE_IN_ONE_STEP,
+          { toolResultTokenBudget: conversation },
+          { toolResultTokenBudget: own(asked) }
+        )
+      );
+      if (askedOnce) {
+        // Asked with the call's first request as it stood before the budget acted: no tool had run yet.
+        expect(
+          asked.map((request) => ({
+            stepNumber: request.stepNumber,
+            modelString: request.modelString,
+            provider: request.provider,
+            toolMessages: request.messages.filter((message) => message.role === 'tool').length,
+          }))
+        ).toEqual([{ stepNumber: 0, modelString: 'claude-opus-5-6', provider: 'anthropic', toolMessages: 0 }]);
+      }
+      expect(sent).toEqual(requests);
     },
     TIMEOUT
   );
