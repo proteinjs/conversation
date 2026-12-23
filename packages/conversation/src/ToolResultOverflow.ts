@@ -113,6 +113,9 @@ export class ToolResultOverflow {
   private static readonly READ_LINES_DEFAULT = 200;
   private static readonly READ_LINES_MAX = 1_000;
 
+  /** How many times this call has read each kept result, by its id: this object is made once for a call. */
+  private readonly readsById = new Map<string, number>();
+
   constructor(
     private readonly args: {
       ceiling: ToolResultCeiling;
@@ -194,6 +197,11 @@ export class ToolResultOverflow {
     if (!record) {
       record = this.record({ id, toolName: part.toolName ?? 'tool', input: part.input, text, reason: 'over-budget' });
       this.args.registry.set(id, record);
+      // The first time this result is set aside for the budget: ids, names and counts, never its text.
+      this.args.logger.info({
+        message: 'Tool result set aside: over the tool-result budget',
+        obj: { id: record.id, toolName: record.toolName, tokens: record.tokens, lines: record.lines },
+      });
       const store = this.args.ceiling.store;
       if (store) {
         void Promise.resolve()
@@ -296,6 +304,7 @@ export class ToolResultOverflow {
     if (!record) {
       return `No set-aside tool result has id "${String(args.id ?? '')}".`;
     }
+    this.noteRead(record);
     const pieces = ToolResultOverflow.pieces(record.text);
     const total = pieces[pieces.length - 1].line;
     const limit = ToolResultOverflow.clamp(
@@ -346,6 +355,24 @@ export class ToolResultOverflow {
       ].join('\n');
     }
     return text;
+  }
+
+  /**
+   * One line at info for each read of a kept result: its id, its tool, why it was kept, how many times this
+   * call has read it and how many reads this call has made. Never a result's text, never a search's words. A
+   * read whose kept result is itself a result of the read tool is a call reading the same thing again.
+   */
+  private noteRead(record: ToolResultRecord): void {
+    const readsOfThisResult = (this.readsById.get(record.id) ?? 0) + 1;
+    this.readsById.set(record.id, readsOfThisResult);
+    let readsByThisCall = 0;
+    this.readsById.forEach((count) => {
+      readsByThisCall += count;
+    });
+    this.args.logger.info({
+      message: 'Kept tool result read',
+      obj: { id: record.id, toolName: record.toolName, reason: record.reason, readsOfThisResult, readsByThisCall },
+    });
   }
 
   /**
