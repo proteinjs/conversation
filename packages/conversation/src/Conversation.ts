@@ -28,6 +28,7 @@ import {
   calculateUsageCostUsd,
 } from './UsageData';
 import type { ModelDataResolver } from './ModelData';
+import { BilledWebSearches } from './BilledWebSearches';
 import { FinishedSteps } from './FinishedSteps';
 import { resolveModel, routedProvider } from './resolveModel';
 import { EmptyDeltaMetadata } from './EmptyDeltaMetadata';
@@ -649,14 +650,14 @@ export type GenerateResponseResult = {
 /**
  * A loop step as the usage mapper reads it — the fields of the SDK's `StepResult` it needs: the
  * step's own usage, its tool calls (id, name, input), its tool results (id, output — the bounded
- * output when the call's result was over the per-result ceiling) and the `tool-error` parts of
- * its content for a call that failed. Loose on purpose: the partial-usage path hands the mapper
- * placeholder steps carrying none of these.
+ * output when the call's result was over the per-result ceiling — and the mark of a result whose
+ * tool the provider ran) and the `tool-error` parts of its content for a call that failed. Loose
+ * on purpose: the partial-usage path hands the mapper placeholder steps carrying none of these.
  */
 type UsageStep = {
   usage?: LanguageModelUsage;
   toolCalls?: Array<{ toolCallId?: string; toolName?: string; input?: unknown }>;
-  toolResults?: Array<{ toolCallId?: string; output?: unknown }>;
+  toolResults?: Array<{ toolCallId?: string; output?: unknown; providerExecuted?: boolean }>;
   content?: Array<{ type?: string; toolCallId?: string; error?: unknown }>;
 };
 
@@ -4078,26 +4079,33 @@ export class Conversation {
   ): UsageData {
     const tokenUsage = Conversation.tokenUsageOf(sdkUsage);
 
+    // THE WEB SEARCHES EACH LISTED STEP'S PROVIDER BILLED (see `BilledWebSearches`), beside the
+    // model each step ran on. A step that carries no usage is a placeholder of the running sum and
+    // states none: the fee of a turn's searches joins its use at the turn's end, where its steps
+    // are listed, so a running sum holds tokens alone and never passes the final one.
+    const stepModels = (steps ?? []).map((_, at) => byModel?.stepModels[at] ?? modelString);
+    const stepSearches = (steps ?? []).map((step, at) =>
+      step.usage ? BilledWebSearches.ofStep(step, stepModels[at]) : 0
+    );
+    const searchesOn = (model: string) =>
+      stepSearches.reduce((sum, searches, at) => (stepModels[at] === model ? sum + searches : sum), 0);
+
     // Count steps as individual requests to the assistant
     const stepCount = steps?.length ?? 1;
     const acc = new UsageDataAccumulator({ model: modelString as TiktokenModel, modelData: this.params.modelData });
-    acc.addTokenUsage(tokenUsage);
+    acc.addTokenUsage(tokenUsage, { billedWebSearches: searchesOn(modelString) });
     // EACH MODEL'S STEPS AT THAT MODEL'S PRICE: the price of the whole is the sum, model by model,
-    // of that model's use at that model's price. One model is the computation above, untouched.
+    // of that model's use at that model's price — its tokens and the searches its steps billed.
+    // One model is the computation above, untouched.
     const priceByModel = byModel?.sums.some((sum) => sum.model !== modelString)
       ? byModel.sums
           .map((sum) =>
             calculateUsageCostUsd(sum.model, Conversation.tokenUsageOf(sum.usage), {
               modelData: this.params.modelData,
+              billedWebSearches: searchesOn(sum.model),
             })
           )
-          .reduce((total, cost) => ({
-            inputUsd: total.inputUsd + cost.inputUsd,
-            cachedInputUsd: total.cachedInputUsd + cost.cachedInputUsd,
-            reasoningUsd: total.reasoningUsd + cost.reasoningUsd,
-            outputUsd: total.outputUsd + cost.outputUsd,
-            totalUsd: total.totalUsd + cost.totalUsd,
-          }))
+          .reduce((total, cost) => UsageDataAccumulator.addCosts(total, cost))
       : undefined;
 
     // Populate tool call stats from steps
@@ -4133,16 +4141,21 @@ export class Conversation {
         outputTokens: stepOutput,
         totalTokens: su.totalTokens ?? stepInput + stepOutput,
       };
+      // The step's OWN usage, priced as the accumulator prices the sum — never the summed usage
+      // (every step would then carry the whole call's price) — at the price of the model the
+      // step ran on: its tokens, and the fee of the web searches its provider billed in it.
+      const stepCost = calculateUsageCostUsd(stepModels[index], stepTokens, {
+        modelData: this.params.modelData,
+        billedWebSearches: stepSearches[index],
+      });
       stepUsages.push({
         ...stepTokens,
         toolCalls: step.toolCalls?.length ?? 0,
         tools: Conversation.stepToolUsage(step, capturedInvocations),
-        // The step's OWN usage, priced as the accumulator prices the sum — never the summed usage
-        // (every step would then carry the whole call's price) — at the price of the model the
-        // step ran on.
-        costUsd: calculateUsageCostUsd(byModel?.stepModels[index] ?? modelString, stepTokens, {
-          modelData: this.params.modelData,
-        }).totalUsd,
+        costUsd: stepCost.totalUsd,
+        // The count is written only with its fee: a step that billed no search, or whose pricing
+        // row states no price for one, reads member for member as it always did.
+        ...(stepCost.webSearchUsd === undefined ? {} : { billedWebSearches: stepSearches[index] }),
       });
     }
 

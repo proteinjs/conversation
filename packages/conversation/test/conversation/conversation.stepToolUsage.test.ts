@@ -23,8 +23,8 @@ import { fixtureModelData, modelDataFromRows } from './fixtureModelData';
 const TIMEOUT = 30_000;
 
 type SdkStep = {
-  toolCalls?: Array<{ toolCallId?: string; toolName?: string; input?: unknown }>;
-  toolResults?: Array<{ toolCallId?: string; output?: unknown }>;
+  toolCalls?: Array<{ toolCallId?: string; toolName?: string; input?: unknown; providerExecuted?: boolean }>;
+  toolResults?: Array<{ toolCallId?: string; output?: unknown; providerExecuted?: boolean }>;
   content?: Array<{ type: string; toolCallId?: string; error?: unknown }>;
   usage?: unknown;
 };
@@ -34,7 +34,8 @@ type ConversationInternals = {
     sdkUsage: unknown,
     modelString: string,
     steps?: SdkStep[],
-    capturedInvocations?: ToolInvocationResult[]
+    capturedInvocations?: ToolInvocationResult[],
+    byModel?: { sums: Array<{ model: string; usage: unknown }>; stepModels: string[] }
   ): UsageData;
 };
 
@@ -119,6 +120,155 @@ const twoSteps = (): SdkStep[] => [
     usage: STEP_1,
   },
   { toolCalls: [], toolResults: [], usage: STEP_2 },
+];
+
+// ── The web searches a provider billed: fixture price rows, and a step for each provider's way ──
+type SearchPricedRow = { inputUsdPer1M: number; outputUsdPer1M: number; perWebSearchUsd?: number };
+/** Fixture price rows: each states the price of one web search the provider itself runs, but the last. */
+const SEARCH_PRICED_ROWS: Record<string, SearchPricedRow> = {
+  'claude-fixture': { inputUsdPer1M: 5.0, outputUsdPer1M: 25.0, perWebSearchUsd: 0.02 },
+  'gpt-fixture': { inputUsdPer1M: 2.0, outputUsdPer1M: 8.0, perWebSearchUsd: 0.02 },
+  'grok-fixture': { inputUsdPer1M: 3.0, outputUsdPer1M: 15.0, perWebSearchUsd: 0.03 },
+  'gemini-fixture': { inputUsdPer1M: 1.0, outputUsdPer1M: 10.0, perWebSearchUsd: 0.02 },
+  'claude-fixture-no-search-price': { inputUsdPer1M: 5.0, outputUsdPer1M: 25.0 },
+};
+const searchPricedModelData = modelDataFromRows({ standard: SEARCH_PRICED_ROWS });
+
+/** One step's use: every step of the rows below states it. */
+const SEARCH_STEP_USE = sdkUsage({ inputTokens: 12_000, outputTokens: 400 });
+/** The use of `stepCount` such steps added up, as a call's sum states it. */
+const searchStepsSummed = (stepCount: number) =>
+  sdkUsage({ inputTokens: 12_000 * stepCount, outputTokens: 400 * stepCount });
+/** `SEARCH_STEP_USE` with the usage the provider itself stated, which a provider package hands on whole as `raw`. */
+const statedByProvider = (raw: Record<string, unknown>) => ({ ...SEARCH_STEP_USE, raw });
+/** A `web_search` call the provider ran, and a result of such a call as the provider package hands it on. */
+const providerRan = (toolCallId: string) => ({ toolCallId, toolName: 'web_search', input: {}, providerExecuted: true });
+const providerResult = (toolCallId: string, output: unknown) => ({ toolCallId, output, providerExecuted: true });
+const WEB_PAGE = { type: 'web_search_result', url: 'https://example.com/a', title: 'A' };
+/** What a turn's record of finished steps says of its models: each model's summed use, and the model of each step. */
+const byModelOf = (models: string[]) => ({
+  sums: models
+    .filter((model, at) => models.indexOf(model) === at)
+    .map((model) => ({ model, usage: searchStepsSummed(models.filter((ranOn) => ranOn === model).length) })),
+  stepModels: models,
+});
+
+/**
+ * One row for each way a provider says how many web searches it billed. `models` names the model
+ * each step ran on (the first is the model the turn names), and `charged` the searches each
+ * step's price holds a fee for.
+ */
+const SEARCH_FEE_ROWS: Array<{ row: string; models: string[]; steps: SdkStep[]; charged: number[] }> = [
+  {
+    row: 'Anthropic states its count in the usage, two searches in one step and one in the next',
+    models: ['claude-fixture', 'claude-fixture'],
+    steps: [
+      {
+        toolCalls: [providerRan('srv-1'), providerRan('srv-2')],
+        toolResults: [providerResult('srv-1', [WEB_PAGE]), providerResult('srv-2', [WEB_PAGE])],
+        usage: statedByProvider({ server_tool_use: { web_search_requests: 2 } }),
+      },
+      {
+        toolCalls: [providerRan('srv-3')],
+        toolResults: [providerResult('srv-3', [WEB_PAGE])],
+        usage: statedByProvider({ server_tool_use: { web_search_requests: 1 } }),
+      },
+    ],
+    charged: [2, 1],
+  },
+  {
+    row: 'Anthropic lists two searches and states one, a search that failed with an error is not billed',
+    models: ['claude-fixture'],
+    steps: [
+      {
+        toolCalls: [providerRan('srv-1'), providerRan('srv-2')],
+        toolResults: [providerResult('srv-1', [WEB_PAGE])],
+        // The failed search has no result part: the SDK records its error.
+        content: [
+          {
+            type: 'tool-error',
+            toolCallId: 'srv-2',
+            error: { type: 'web_search_tool_result_error', errorCode: 'unavailable' },
+          },
+        ],
+        usage: statedByProvider({ server_tool_use: { web_search_requests: 1 } }),
+      },
+    ],
+    charged: [1],
+  },
+  {
+    row: 'OpenAI lists a search, an opened page and a find in a page, and the search alone is counted',
+    models: ['gpt-fixture'],
+    steps: [
+      {
+        toolCalls: [
+          providerRan('ws-1'),
+          providerRan('ws-2'),
+          providerRan('ws-3'),
+          { toolCallId: 'own-1', toolName: 'lookup', input: { query: 'alpha' } },
+        ],
+        toolResults: [
+          providerResult('ws-1', { action: { type: 'search', query: 'alpha' } }),
+          providerResult('ws-2', { action: { type: 'openPage', url: 'https://example.com/a' } }),
+          providerResult('ws-3', { action: { type: 'findInPage', url: 'https://example.com/a', pattern: 'alpha' } }),
+          // A tool the loop ran itself, whose result happens to read like a search: not the provider's.
+          { toolCallId: 'own-1', output: { action: { type: 'search' } } },
+        ],
+        usage: SEARCH_STEP_USE,
+      },
+    ],
+    charged: [1],
+  },
+  {
+    row: 'xAI lists three attempts and states two in the usage, an attempt that failed is not billed',
+    models: ['grok-fixture'],
+    steps: [
+      {
+        toolCalls: [providerRan('ws-1'), providerRan('ws-2'), providerRan('ws-3')],
+        toolResults: [
+          providerResult('ws-1', { action: { type: 'search', query: 'alpha' } }),
+          providerResult('ws-2', { action: { type: 'openPage', url: 'https://example.com/a' } }),
+          providerResult('ws-3', {}),
+        ],
+        usage: statedByProvider({ server_side_tool_usage_details: { web_search_calls: 2 } }),
+      },
+    ],
+    charged: [2],
+  },
+  {
+    row: 'Google states no billed count on a reply, so nothing is added whatever its pricing row states',
+    models: ['gemini-fixture'],
+    steps: [
+      {
+        // Not a shape Google sends: whatever a step on its model carries, no way of counting reads it.
+        toolCalls: [providerRan('gs-1')],
+        toolResults: [providerResult('gs-1', { action: { type: 'search', query: 'alpha' } })],
+        usage: statedByProvider({ server_tool_use: { web_search_requests: 1 } }),
+      },
+    ],
+    charged: [0],
+  },
+  {
+    row: 'a pricing row that states no price for a search, so nothing is added',
+    models: ['claude-fixture-no-search-price'],
+    steps: [{ usage: statedByProvider({ server_tool_use: { web_search_requests: 2 } }) }],
+    charged: [0],
+  },
+  {
+    row: 'two models in one turn, each step at its own model’s price for a search',
+    models: ['claude-fixture', 'grok-fixture'],
+    steps: [
+      {
+        toolCalls: [providerRan('srv-1'), providerRan('srv-2')],
+        usage: statedByProvider({ server_tool_use: { web_search_requests: 2 } }),
+      },
+      {
+        toolCalls: [providerRan('ws-1')],
+        usage: statedByProvider({ server_side_tool_usage_details: { web_search_calls: 1 } }),
+      },
+    ],
+    charged: [2, 1],
+  },
 ];
 
 describe('StepUsage.tools — a step names its tool calls with their sizes', () => {
@@ -248,6 +398,38 @@ describe('StepUsage.tools — a step names its tool calls with their sizes', () 
     expect(tools[1].resultTokens).toBe(countTokens(JSON.stringify(OPEN_OUTPUT)));
     expect(tools[2].resultTokens).toBe(countTokens(JSON.stringify({ results: ['one', 'two'] })));
   });
+
+  test.each(SEARCH_FEE_ROWS)(
+    'a step’s price holds the fee of the web searches its provider billed: $row',
+    ({ models, steps, charged }) => {
+      const usage = internals(searchPricedModelData).mapSdkUsage(
+        searchStepsSummed(steps.length),
+        models[0],
+        steps,
+        undefined,
+        byModelOf(models)
+      );
+
+      // Each step costs its tokens at its own model's price, plus one fee for each search charged.
+      const tokensUsd = (model: string) =>
+        calculateUsageCostUsd(model, tokenUsageOf(SEARCH_STEP_USE), { modelData: searchPricedModelData }).totalUsd;
+      const feeUsd = (model: string) => SEARCH_PRICED_ROWS[model].perWebSearchUsd ?? 0;
+      const expected = models.map((model, at) => tokensUsd(model) + charged[at] * feeUsd(model));
+      expect(usage.steps).toHaveLength(steps.length);
+      usage.steps!.forEach((step, at) => expect(step.costUsd).toBeCloseTo(expected[at], 12));
+
+      // The count is written only with its fee: a charged step names its searches, and any other
+      // step reads member for member as it always did.
+      expect(usage.steps).toMatchObject(
+        charged.map((searches) => (searches > 0 ? { billedWebSearches: searches } : {}))
+      );
+      expect(usage.steps!.map((step) => 'billedWebSearches' in step)).toEqual(charged.map((searches) => searches > 0));
+
+      // The sum over the steps is the turn's total, on one model and on two.
+      const stepsUsd = usage.steps!.reduce((sum, step) => sum + step.costUsd, 0);
+      expect(Math.abs(stepsUsd - usage.totalCostUsd.totalUsd)).toBeLessThanOrEqual(1e-9 * steps.length);
+    }
+  );
 });
 
 // ── The real loop: a scripted model, the ceiling, both consumer roads ──

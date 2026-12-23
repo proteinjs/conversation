@@ -40,6 +40,13 @@ export type ModelApiCost = {
   imageOutputUsdPer1M?: number;
   /** USD per picture made, for a vendor with a flat price per picture */
   perImageUsd?: number;
+  /**
+   * USD per web search the provider itself runs and bills, for a provider with a flat price per
+   * search. Read only by `calculateUsageCostUsd`, for the searches a request's usage says the
+   * provider billed. A price a provider does not publish stays absent: a search then adds nothing
+   * to a call's cost, never a borrowed price.
+   */
+  perWebSearchUsd?: number;
 };
 
 export type UsageCostUsd = {
@@ -47,6 +54,13 @@ export type UsageCostUsd = {
   cachedInputUsd: number;
   reasoningUsd: number;
   outputUsd: number;
+  /**
+   * The fee of the web searches the provider ran and billed, at the pricing row's price for one
+   * search (`ModelApiCost.perWebSearchUsd`). Present only where a fee was added: absent, not zero,
+   * for a request that billed no search and for a pricing row that states no price for one.
+   */
+  webSearchUsd?: number;
+  /** `inputUsd` + `outputUsd`, plus `webSearchUsd` where there is one. */
   totalUsd: number;
 };
 
@@ -96,11 +110,18 @@ export type StepUsage = TokenUsage & {
   /** The step's tool calls in call order — one entry per call; empty for a step that called none. */
   tools: StepToolUsage[];
   /**
-   * The USD cost of the step's OWN token usage, priced exactly as `totalCostUsd` prices the sum
-   * (`calculateUsageCostUsd` with the same pricing data) — Σ over `steps` reconciles to
+   * The USD cost of the step's OWN usage, priced exactly as `totalCostUsd` prices the sum
+   * (`calculateUsageCostUsd` with the same pricing data): its tokens, plus the fee of the web
+   * searches its provider billed in it (`billedWebSearches`) — Σ over `steps` reconciles to
    * `totalCostUsd.totalUsd`. 0 for an unpriced model, as the totals are.
    */
   costUsd: number;
+  /**
+   * How many web searches the step's provider ran and billed in it. Present only on a step whose
+   * `costUsd` holds their fee: absent for a step that billed none and for a pricing row that states
+   * no price for a search.
+   */
+  billedWebSearches?: number;
 };
 
 /**
@@ -187,12 +208,18 @@ export class UsageDataAccumulator {
     };
   }
 
-  addTokenUsage(tokenUsage: TokenUsage, opts?: { serviceTier?: string }) {
+  /**
+   * Adds one request's usage. `billedWebSearches` is how many web searches the provider ran and
+   * billed in that request (see `calculateUsageCostUsd`); omitted, the request is priced by its
+   * tokens alone.
+   */
+  addTokenUsage(tokenUsage: TokenUsage, opts?: { serviceTier?: string; billedWebSearches?: number }) {
     this.usageData.totalRequestsToAssistant++;
 
     const cost = calculateUsageCostUsd(this.usageData.model, tokenUsage, {
       modelData: this.modelData,
       serviceTier: opts?.serviceTier,
+      billedWebSearches: opts?.billedWebSearches,
     });
 
     if (!this.processedInitialRequest) {
@@ -205,13 +232,7 @@ export class UsageDataAccumulator {
       if (!this.usageData.totalCostUsd) {
         this.usageData.totalCostUsd = { ...cost };
       } else {
-        this.usageData.totalCostUsd = {
-          inputUsd: this.usageData.totalCostUsd.inputUsd + cost.inputUsd,
-          cachedInputUsd: this.usageData.totalCostUsd.cachedInputUsd + cost.cachedInputUsd,
-          reasoningUsd: this.usageData.totalCostUsd.reasoningUsd + cost.reasoningUsd,
-          outputUsd: this.usageData.totalCostUsd.outputUsd + cost.outputUsd,
-          totalUsd: this.usageData.totalCostUsd.totalUsd + cost.totalUsd,
-        };
+        this.usageData.totalCostUsd = UsageDataAccumulator.addCosts(this.usageData.totalCostUsd, cost);
       }
       // NB: no per-step rounding here. Rounding each request to cents drops
       // sub-cent costs (a real money-loss bug when summing many small requests);
@@ -235,6 +256,24 @@ export class UsageDataAccumulator {
 
     this.usageData.callsPerTool[toolName]++;
     this.usageData.totalToolCalls++;
+  }
+
+  /**
+   * Two costs added part by part — the one place costs are summed, for the accumulator, for
+   * `aggregateUsageData` and for a turn whose steps ran on more than one model. The web search fee
+   * stays absent, not zero, where neither cost holds one, so a sum of requests that billed no
+   * search reads as it always did.
+   */
+  static addCosts(a: UsageCostUsd, b: UsageCostUsd): UsageCostUsd {
+    const webSearchUsd = (a.webSearchUsd ?? 0) + (b.webSearchUsd ?? 0);
+    return {
+      inputUsd: a.inputUsd + b.inputUsd,
+      cachedInputUsd: a.cachedInputUsd + b.cachedInputUsd,
+      reasoningUsd: a.reasoningUsd + b.reasoningUsd,
+      outputUsd: a.outputUsd + b.outputUsd,
+      ...(webSearchUsd > 0 ? { webSearchUsd } : {}),
+      totalUsd: a.totalUsd + b.totalUsd,
+    };
   }
 }
 
@@ -278,11 +317,7 @@ export function aggregateUsageData(list: UsageData[]): UsageData | undefined {
       out.callsPerTool[k] = (out.callsPerTool[k] ?? 0) + v;
     }
 
-    out.totalCostUsd.inputUsd += u.totalCostUsd.inputUsd;
-    out.totalCostUsd.cachedInputUsd += u.totalCostUsd.cachedInputUsd;
-    out.totalCostUsd.reasoningUsd += u.totalCostUsd.reasoningUsd;
-    out.totalCostUsd.outputUsd += u.totalCostUsd.outputUsd;
-    out.totalCostUsd.totalUsd += u.totalCostUsd.totalUsd;
+    out.totalCostUsd = UsageDataAccumulator.addCosts(out.totalCostUsd, u.totalCostUsd);
     // Full precision retained; rounding happens only at display/ledger.
   }
 
@@ -352,17 +387,22 @@ const normalizeServiceTierForPricing = (serviceTier?: string): UsagePricingTier 
 };
 
 /**
- * Compute the USD cost of one request's token usage from the pricing row the
+ * Compute the USD cost of one request's usage from the pricing row the
  * given {@link ModelDataResolver} resolves for `model` (pricing DATA lives
  * with the resolver's owner; this function owns only the math). Returns the
  * explicit all-zero cost when the resolver has no row for the model — callers
  * distinguish that "unpriced" case via the resolver (e.g. a `priced` flag on
  * the ledger), never by a fabricated price.
+ *
+ * `billedWebSearches` is how many web searches the provider itself ran and
+ * billed in the request, as the provider states it; each adds the row's
+ * `perWebSearchUsd` to the total. Omitted, or priced by a row that states no
+ * price for a search, the cost is the tokens' alone and reads as it always did.
  */
 export const calculateUsageCostUsd = (
   model: string,
   tokenUsage: TokenUsage,
-  opts: { modelData: ModelDataResolver; serviceTier?: string }
+  opts: { modelData: ModelDataResolver; serviceTier?: string; billedWebSearches?: number }
 ): UsageCostUsd => {
   const tier = normalizeServiceTierForPricing(opts.serviceTier);
   const normalizedModelId = normalizeModelIdForPricing(model);
@@ -407,18 +447,26 @@ export const calculateUsageCostUsd = (
   const cachedInputUsd = (cachedInputTokens * cachedRate) / TOKENS_PER_1M;
   const reasoningUsd = (reasoningTokens * pricing.outputUsdPer1M) / TOKENS_PER_1M;
   const outputUsd = (outputTokens * pricing.outputUsdPer1M) / TOKENS_PER_1M;
-  // total = input + output ONLY. `inputUsd` already folds in cached + cache-write;
-  // `reasoningUsd` is already inside `outputUsd` (providers count reasoning within
-  // output_tokens). Adding either would double-count. Full precision is retained
+  // The web searches the provider ran and billed are a flat fee beside the tokens. A row that
+  // states no price for one adds nothing — an absent price is never a borrowed one.
+  const billedWebSearches = Number.isFinite(opts.billedWebSearches) ? Math.max(0, Number(opts.billedWebSearches)) : 0;
+  const perWebSearchUsd = typeof pricing.perWebSearchUsd === 'number' ? pricing.perWebSearchUsd : 0;
+  const webSearchUsd = billedWebSearches > 0 && perWebSearchUsd > 0 ? billedWebSearches * perWebSearchUsd : 0;
+  // total = input + output + the web search fee, and nothing else. `inputUsd` already folds in
+  // cached + cache-write; `reasoningUsd` is already inside `outputUsd` (providers count reasoning
+  // within output_tokens). Adding either would double-count. Full precision is retained
   // here — rounding to cents happens at the display/ledger boundary, never per
   // request (per-step rounding silently zeroed sub-cent calls).
-  const totalUsd = inputUsd + outputUsd;
+  const totalUsd = inputUsd + outputUsd + webSearchUsd;
 
   return {
     inputUsd,
     cachedInputUsd,
     reasoningUsd,
     outputUsd,
+    // Absent, not zero, where no fee was added: a request that billed no search reads member for
+    // member as it always did.
+    ...(webSearchUsd > 0 ? { webSearchUsd } : {}),
     totalUsd,
   };
 };

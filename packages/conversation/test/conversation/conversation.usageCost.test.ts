@@ -23,6 +23,13 @@ const tokens = (over: Partial<TokenUsage>): TokenUsage => ({
   ...over,
 });
 
+// A fixture row that also states the price of one web search the provider itself runs and bills.
+const WEB_SEARCH_MODEL = 'fixture-web-search-priced';
+const WEB_SEARCH_PRICED_ROW = { inputUsdPer1M: 5.0, outputUsdPer1M: 25.0, perWebSearchUsd: 0.01 };
+const webSearchModelData = modelDataFromRows({ standard: { [WEB_SEARCH_MODEL]: WEB_SEARCH_PRICED_ROW } });
+/** The options of a request in which the provider billed `billedWebSearches` web searches. */
+const billed = (billedWebSearches: number, modelData = webSearchModelData) => ({ modelData, billedWebSearches });
+
 describe('calculateUsageCostUsd', () => {
   // Fixture row with full cache economics: input 5.0, cachedInput 0.5,
   // cacheWrite 6.25, output 25.0 per 1M (the shape of a standard Anthropic row).
@@ -199,6 +206,39 @@ describe('calculateUsageCostUsd', () => {
     // the flex request billed the flex row (input 1.0), not the standard row (5.0).
     expect(flex.totalUsd).toBeCloseTo(1.0, 5);
   });
+
+  it('adds the fee of each web search the provider billed, and nothing for a row that states no price for one', () => {
+    const use = tokens({ inputTokens: 1_000_000, outputTokens: 200_000, totalTokens: 1_200_000 });
+    const tokensAlone = calculateUsageCostUsd(WEB_SEARCH_MODEL, use, { modelData: webSearchModelData });
+    const threeSearches = calculateUsageCostUsd(WEB_SEARCH_MODEL, use, billed(3));
+
+    // 1M in at 5.0 + 200k out at 25.0 = $10.00 of tokens; three searches at $0.01 each = $0.03.
+    expect(tokensAlone.totalUsd).toBeCloseTo(10.0, 9);
+    expect(threeSearches.totalUsd).toBeCloseTo(10.03, 9);
+    // The fee is a part of its own beside the token parts, which it leaves as they were.
+    expect(threeSearches).toMatchObject({
+      inputUsd: tokensAlone.inputUsd,
+      outputUsd: tokensAlone.outputUsd,
+      webSearchUsd: 3 * 0.01,
+    });
+
+    // A request that billed no search reads member for member as it always did: the fee part is
+    // absent, not zero.
+    expect(calculateUsageCostUsd(WEB_SEARCH_MODEL, use, billed(0))).toStrictEqual(tokensAlone);
+    expect(Object.keys(tokensAlone).sort()).toEqual([
+      'cachedInputUsd',
+      'inputUsd',
+      'outputUsd',
+      'reasoningUsd',
+      'totalUsd',
+    ]);
+
+    // A row that states no price for a search: its searches add nothing and the cost reads as it
+    // always did. An absent price is never a borrowed one.
+    expect(calculateUsageCostUsd(MODEL, use, billed(3, modelData))).toStrictEqual(
+      calculateUsageCostUsd(MODEL, use, { modelData })
+    );
+  });
 });
 
 const usageData = (model: string, outputTokens: number, totalUsd: number): UsageData =>
@@ -229,5 +269,22 @@ describe('aggregateUsageData', () => {
   it('falls back to the first model when nothing has output yet', () => {
     const agg = aggregateUsageData([usageData('fixture-nano-model', 0, 0), usageData('fixture-model', 0, 0)]);
     expect(agg?.model).toBe('fixture-nano-model');
+  });
+
+  it('holds the web search fees of the calls it sums in its total', () => {
+    const use = tokens({ inputTokens: 1_000_000, totalTokens: 1_000_000 });
+    /** One call's usage, priced by the library's own math: $5.00 of tokens and a cent for each search. */
+    const call = (billedWebSearches: number): UsageData => ({
+      ...usageData(WEB_SEARCH_MODEL, 0, 0),
+      totalTokenUsage: use,
+      totalCostUsd: calculateUsageCostUsd(WEB_SEARCH_MODEL, use, billed(billedWebSearches)),
+    });
+
+    const agg = aggregateUsageData([call(2), call(3), call(0)]);
+
+    // Three calls of $5.00 of tokens, and five searches between them.
+    expect(agg?.totalCostUsd.totalUsd).toBeCloseTo(15.05, 9);
+    // The fee is still a part of its own in the sum, beside the token parts.
+    expect(agg?.totalCostUsd).toMatchObject({ inputUsd: 15, webSearchUsd: 2 * 0.01 + 3 * 0.01 });
   });
 });
