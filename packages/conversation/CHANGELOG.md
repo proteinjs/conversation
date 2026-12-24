@@ -3,6 +3,25 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [6.22.0](https://github.com/proteinjs/conversation/compare/@proteinjs/conversation@6.21.0...@proteinjs/conversation@6.22.0) (2026-12-24)
+
+
+### Bug Fixes
+
+* **conversation:** a request that shortened something sends a Claude model no thinking back ([849bc98](https://github.com/proteinjs/conversation/commit/849bc98a02421bc8c15d61266a3b40d06974e28f))
+* **conversation:** the read tool returns the part that was asked for ([9f1c913](https://github.com/proteinjs/conversation/commit/9f1c91388dde7c82902dfb215518a7b5094efa86))
+
+
+### Features
+
+* **conversation:** a call may carry its own tool-result budget ([f2bbe7a](https://github.com/proteinjs/conversation/commit/f2bbe7a5cc738f60036d6393a21b7576d4694678))
+* **conversation:** thinking off is one setting on every Claude model, and a request reports that it carried it ([c9ae858](https://github.com/proteinjs/conversation/commit/c9ae858b709baebae2047d7cfe841f5b557a9869))
+* **conversation:** two log lines say when a result is set aside for the budget and when a kept result is read ([91895e0](https://github.com/proteinjs/conversation/commit/91895e04a61fe4f190f09ea25f6ccf96e83c7877))
+
+
+
+
+
 # [6.21.0](https://github.com/proteinjs/conversation/compare/@proteinjs/conversation@6.20.12...@proteinjs/conversation@6.21.0) (2026-12-21)
 
 
